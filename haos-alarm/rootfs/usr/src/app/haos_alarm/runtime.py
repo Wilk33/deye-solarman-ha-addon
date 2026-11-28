@@ -44,6 +44,7 @@ class AlarmApp:
 		self.values[TEST_ENTITY_ID]=0.0
 		self.state="initializing"
 		self._output_active=False
+		self._unavailable_reasons: dict[str,str]={}
 		self._lock=threading.RLock()
 
 	def validate_notification_targets(self) -> list[str]:
@@ -95,14 +96,24 @@ class AlarmApp:
 					continue
 				try:
 					payload=self.home_assistant.get_state(monitor.entity_id)
-					value=float(str(payload.get("state","")).replace(",","."))
+					if not isinstance(payload,dict):
+						raise ValueError("nieprawidłowa odpowiedź stanu encji")
+					raw=payload.get("state")
+					if raw is None or str(raw).strip().lower() in {"","unknown","unavailable","none","null"}:
+						raise ValueError(f"brak wartości ({raw})")
+					value=float(str(raw).replace(",","."))
 					if not math.isfinite(value):
 						raise ValueError("wartość nie jest skończona")
 					level=monitor.evaluate(value)
-				except (KeyError,TypeError,ValueError,OSError) as error:
-					LOGGER.warning("Nie można odczytać %s: %s",monitor.entity_id,error)
+				except (KeyError,TypeError,ValueError,OSError,RuntimeError) as error:
+					if monitor.entity_id not in self._unavailable_reasons:
+						LOGGER.warning("Brak prawidłowej wartości sensora %s: %s. Pomijam ten sensor; pozostałe są monitorowane",monitor.entity_id,error)
+					self._unavailable_reasons[monitor.entity_id]=str(error)
 					value=None
 					level=AlarmLevel.UNAVAILABLE
+				else:
+					if self._unavailable_reasons.pop(monitor.entity_id,None) is not None:
+						LOGGER.info("Przywrócono odczyt sensora %s: wartość=%s",monitor.entity_id,value)
 				self._record_monitor_value(monitor,value,level)
 			self._apply_global_level()
 			self._publish_state()
@@ -194,7 +205,7 @@ class AlarmApp:
 		if any(level is not None for level in self.acknowledged_levels.values()):
 			self.state="acknowledged"
 			return
-		level=aggregate_level(list(self.levels.values()))
+		level=aggregate_level([level for level in self.levels.values() if level != AlarmLevel.UNAVAILABLE])
 		self.state="ok" if level == AlarmLevel.DISABLED else level.state
 
 	def _set_output(self,active: bool) -> None:
@@ -238,6 +249,10 @@ class AlarmApp:
 		self.publisher.publish(f"{self.base_topic}/state/test_value",self.values[TEST_ENTITY_ID])
 		self.publisher.publish(f"{self.base_topic}/state/state",self.state)
 		self.publisher.publish(f"{self.base_topic}/state/attributes",{
+			"unavailable_entities":list(self._unavailable_reasons),
+			"unavailable_count":len(self._unavailable_reasons),
+			"available_monitors":sum(1 for monitor in self.monitors if monitor.enabled and self.values[monitor.entity_id] is not None),
+			"data_complete":not self._unavailable_reasons,
 			"output_active":self._output_active,
 			"output_mode":self.options.get("output_mode","audio"),
 			"monitors":[
@@ -246,6 +261,7 @@ class AlarmApp:
 					"name":monitor.name,
 					"level":self.levels[monitor.entity_id].value,
 					"value":self.values[monitor.entity_id],
+					"read_error":self._unavailable_reasons.get(monitor.entity_id),
 					"configured":monitor.enabled,
 					"acknowledged":self.acknowledged_levels[monitor.entity_id] is not None,
 					"armed":self.acknowledged_levels[monitor.entity_id] is None,

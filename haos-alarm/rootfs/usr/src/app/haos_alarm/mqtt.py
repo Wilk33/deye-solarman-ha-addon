@@ -19,7 +19,7 @@ def discovery_messages(discovery_prefix: str,base_topic: str,device_name: str) -
 		"name":device_name,
 		"manufacturer":"Wilk33",
 		"model":"HAOS Alarm",
-		"sw_version":"1.0.2",
+		"sw_version":"1.0.3",
 	}
 	button=DiscoveryMessage(
 		"button",

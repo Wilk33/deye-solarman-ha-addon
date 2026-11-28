@@ -1,4 +1,4 @@
-# Alarm 1.0.2
+# Alarm 1.0.3
 
 Dodatek monitoruje dowolne liczbowe encje Home Assistant i uruchamia dokładnie jeden skonfigurowany rodzaj wyjścia alarmowego: audio albo GPIO Raspberry Pi 5.
 

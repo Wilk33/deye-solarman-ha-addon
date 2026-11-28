@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.3
+
+- Brak lub błędna wartość jednego sensora nie zmienia całego stanu alarmu na unavailable.
+- Utrata odczytu jest logowana raz na okres niedostępności, a odzyskanie wartości przywraca monitorowanie bez restartu.
+- Błędna odpowiedź klienta HA nie przerywa sprawdzania kolejnych sensorów.
+- Dodano listę brakujących odczytów, liczby czujników i opis błędu w atrybutach istniejącego sensora stanu.
+
 ## 1.0.2
 
 - Dodano encję `number.haos_alarm_test_value` do sprawdzania ostrzeżeń, alarmów, potwierdzenia i ponownego uzbrojenia.

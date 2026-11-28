@@ -202,6 +202,77 @@ class FakeOutput:
 
 
 class AlarmRuntimeTests(unittest.TestCase):
+	def test_missing_sensor_does_not_hide_healthy_sensor_or_repeat_warning(self) -> None:
+		from haos_alarm.runtime import AlarmApp
+		ha=FakeHomeAssistant({"sensor.bad":"unavailable","sensor.good":"30"})
+		mqtt=FakePublisher()
+		app=AlarmApp({"monitored_entities":[
+			{"entity_id":"sensor.bad","alarm_high":"60"},
+			{"entity_id":"sensor.good","alarm_high":"60"},
+		]},ha,mqtt,FakeOutput())
+		with self.assertLogs("haos_alarm.runtime",level="WARNING") as logs:
+			app.poll_once()
+			app.poll_once()
+		self.assertEqual(len(logs.output),1)
+		self.assertEqual(app.state,"ok")
+		self.assertEqual(app.levels['sensor.bad'],AlarmLevel.UNAVAILABLE)
+		attributes=next(payload for topic,payload,retain in reversed(mqtt.messages) if topic.endswith('/attributes'))
+		self.assertEqual(attributes['unavailable_entities'],['sensor.bad'])
+		self.assertEqual(attributes['available_monitors'],1)
+
+	def test_read_failure_is_isolated_and_other_sensor_can_alarm(self) -> None:
+		from haos_alarm.runtime import AlarmApp
+		for failure in (KeyError('missing'),OSError('HTTP 404'),RuntimeError('malformed HA state')):
+			with self.subTest(failure=failure):
+				ha=FakeHomeAssistant({'sensor.good':'70'})
+				read=ha.get_state
+				def get_state(entity_id):
+					if entity_id == 'sensor.bad':
+						raise failure
+					return read(entity_id)
+				ha.get_state=get_state
+				output=FakeOutput()
+				app=AlarmApp({'monitored_entities':[
+					{'entity_id':'sensor.bad','alarm_high':'60'},
+					{'entity_id':'sensor.good','alarm_high':'60'},
+				]},ha,FakePublisher(),output)
+				app.poll_once()
+				self.assertEqual(app.state,'alarm')
+				self.assertEqual(output.active,[True])
+
+	def test_invalid_values_recover_without_restart(self) -> None:
+		from haos_alarm.runtime import AlarmApp
+		for value in ('unknown','unavailable','',None,'NaN','inf','bad'):
+			with self.subTest(value=value):
+				ha=FakeHomeAssistant({'sensor.test':value})
+				app=AlarmApp({'monitored_entities':[{'entity_id':'sensor.test','warning_high':'50','alarm_high':'60'}]},ha,FakePublisher(),FakeOutput())
+				app.poll_once()
+				self.assertEqual(app.state,'ok')
+				ha.states['sensor.test']='55'
+				with self.assertLogs('haos_alarm.runtime',level='INFO') as logs:
+					app.poll_once()
+				self.assertEqual(app.state,'warning')
+				self.assertTrue(any('Przywrócono odczyt' in line for line in logs.output))
+
+	def test_bad_sensor_does_not_disable_test_slider(self) -> None:
+		from haos_alarm.runtime import AlarmApp
+		app=AlarmApp({'monitored_entities':[{'entity_id':'sensor.missing','alarm_high':'60'}]},FakeHomeAssistant({}),FakePublisher(),FakeOutput())
+		app.poll_once()
+		app.set_test_value(20)
+		self.assertEqual(app.state,'alarm')
+
+	def test_missing_value_does_not_rearm_acknowledged_sensor(self) -> None:
+		from haos_alarm.runtime import AlarmApp
+		ha=FakeHomeAssistant({'sensor.test':'65'})
+		app=AlarmApp({'monitored_entities':[{'entity_id':'sensor.test','warning_high':'50','alarm_high':'60','hysteresis':'5'}]},ha,FakePublisher(),FakeOutput())
+		app.poll_once()
+		app.acknowledge_active_alarms()
+		ha.states['sensor.test']='unavailable'
+		app.poll_once()
+		ha.states['sensor.test']='65'
+		app.poll_once()
+		self.assertEqual(app.state,'acknowledged')
+		self.assertEqual(app.acknowledged_levels['sensor.test'],AlarmLevel.ALARM_HIGH)
 	def test_poll_skips_thresholdless_entry_and_notifies_only_on_transition(self) -> None:
 		from haos_alarm.runtime import AlarmApp
 
@@ -304,7 +375,8 @@ class AlarmRuntimeTests(unittest.TestCase):
 
 		app.poll_once()
 
-		self.assertEqual(app.state,"unavailable")
+		self.assertEqual(app.levels['sensor.hot'],AlarmLevel.UNAVAILABLE)
+		self.assertEqual(app.state,"ok")
 
 	def test_acknowledged_sensor_stays_silent_until_rearm_threshold(self) -> None:
 		from haos_alarm.runtime import AlarmApp

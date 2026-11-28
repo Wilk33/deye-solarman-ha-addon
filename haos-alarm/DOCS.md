@@ -1,4 +1,28 @@
-# Alarm 1.0.2
+# Alarm 1.0.3
+
+## Brak wartości czujnika
+
+Brak encji, `unknown`, `unavailable`, pusta wartość, nieliczbowa lub nieskończona
+wartość oraz błąd odpowiedzi HA wyłączają z oceny tylko dany czujnik. Pozostałe
+czujniki, powiadomienia, potwierdzanie alarmu i suwak testowy nadal działają.
+Każdy czujnik jest ponownie odczytywany w kolejnym cyklu. Prawidłowy odczyt
+automatycznie przywraca sprawdzanie progów, bez restartu dodatku.
+
+Log zawiera jedno ostrzeżenie na okres niedostępności danego czujnika oraz wpis
+o odzyskaniu odczytu. Atrybuty `sensor.haos_alarm_state` zawierają:
+
+- `unavailable_entities` - identyfikatory niedostępnych czujników;
+- `unavailable_count` - ich liczbę;
+- `available_monitors` - liczbę rzeczywistych czujników z progami i poprawną wartością;
+- `data_complete` - informację, czy wszystkie sprawdzane czujniki mają odczyty;
+- `monitors[].read_error` - ostatni błąd konkretnego czujnika.
+
+Stan ogólny opisuje alarmy i ostrzeżenia, a nie dostępność pomiarów. `ok` oznacza
+brak aktualnie wykrytych przekroczeń; nie gwarantuje kompletu odczytów.
+Nawet gdy wszystkie rzeczywiste czujniki są niedostępne, proces i suwak testowy
+działają, a atrybuty pokazują brak pomiarów. Nie podstawiamy zera ani poprzedniej
+wartości w miejsce brakującego odczytu. Brak pomiaru nie uzbraja ponownie
+potwierdzonego alarmu - nadal wymagane jest osiągnięcie progu histerezy.
 
 Dodatek monitoruje dowolne liczbowe encje Home Assistant i uruchamia dokładnie jeden skonfigurowany rodzaj wyjścia alarmowego: audio albo GPIO Raspberry Pi 5.
 
