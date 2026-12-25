@@ -1,0 +1,40 @@
+name: CC2 Notifications
+version: "0.1.0"
+slug: cc2-notifications
+description: Powiadomienia Elegoo Centauri Carbon 2 o zakończeniu, błędzie i ostygnięciu
+url: "https://github.com/Wilk33/deye-solarman-ha-addon"
+stage: experimental
+init: false
+startup: application
+homeassistant_api: true
+arch:
+  - aarch64
+  - amd64
+options:
+  print_status: ""
+  task_id: sensor.drukarka_3d_cc2_task_id
+  file_name: ""
+  bed_temperature: ""
+  target_bed_temperature: ""
+  print_error_reason: ""
+  print_error: ""
+  telemetry_entities: []
+  notification_targets: []
+  cooling_threshold_c: 30
+  stale_after_seconds: 120
+  offline_alert_after_seconds: 300
+schema:
+  print_status: str?
+  task_id: str?
+  file_name: str?
+  bed_temperature: str?
+  target_bed_temperature: str?
+  print_error_reason: str?
+  print_error: str?
+  telemetry_entities:
+    - str
+  notification_targets:
+    - str
+  cooling_threshold_c: float(0,100)
+  stale_after_seconds: int(30,3600)
+  offline_alert_after_seconds: int(0,86400)

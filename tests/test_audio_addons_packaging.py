@@ -12,10 +12,10 @@ ROOT=Path(__file__).resolve().parents[1]
 
 
 class AudioAddonPackagingTests(unittest.TestCase):
-	def test_repository_exposes_three_installable_addons(self) -> None:
+	def test_repository_exposes_installable_addons(self) -> None:
 		self.assertEqual(
 			sorted(path.parent.name for path in ROOT.glob("*/config.yaml")),
-			["continuous-noise","deye-solarman-diagnostics","haos-alarm"],
+			["cc2-notifications","continuous-noise","deye-solarman-diagnostics","haos-alarm"],
 		)
 
 	def test_alarm_manifest_has_exclusive_mode_and_dynamic_monitor_list(self) -> None:

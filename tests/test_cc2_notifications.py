@@ -1,0 +1,266 @@
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import sys
+import time
+import unittest
+from contextlib import closing
+from datetime import datetime,timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/"cc2-notifications"))
+from cc2_notify import runtime
+from cc2_notify.model import Config,Reading
+from cc2_notify.monitor import Monitor
+
+
+FIELDS={field:f"sensor.cc2_{field}" for field in (
+	"print_status","task_id","file_name","bed_temperature","target_bed_temperature","print_error","print_error_reason",
+)}
+CONFIG=Config.from_options({**FIELDS,"notification_targets":["notify.mobile_app_test"]})
+NOW=1_800_000_000
+
+
+def reading(at,status="printing",bed="60",target="60",task="job-1",reason="ok",error="none"):
+	timestamp=datetime.fromtimestamp(at,timezone.utc).isoformat()
+	values=(status,task,"test.gcode",bed,target,error,reason)
+	return Reading({
+		entity:{"entity_id":entity,"state":state,"last_changed":timestamp,"last_updated":timestamp}
+		for entity,state in zip(FIELDS.values(),values,strict=True)
+	},CONFIG)
+
+
+class Cc2MonitorTests(unittest.TestCase):
+	def setUp(self):
+		self.temp=TemporaryDirectory()
+		self.addCleanup(self.temp.cleanup)
+		self.path=Path(self.temp.name)/"test.sqlite3"
+		self.open_monitor()
+
+	def open_monitor(self):
+		self.monitor=Monitor(self.path,CONFIG)
+		self.addCleanup(self.monitor.close)
+
+	def kinds(self):
+		return [row["kind"] for row in self.monitor.db.execute("SELECT kind FROM outbox ORDER BY id")]
+
+	def test_short_gap_preserves_job_and_rejects_missing_temperature(self):
+		self.monitor.update(reading(NOW),NOW)
+		self.monitor.update(reading(NOW+1,status="unavailable"),NOW+1)
+		self.monitor.update(None,NOW+120)
+		self.assertEqual(self.kinds(),[])
+		self.monitor.update(reading(NOW+181,status="complete",bed="unknown",target="0"),NOW+181)
+		self.assertEqual(self.kinds(),["complete"])
+		self.monitor.update(reading(NOW+184,status="idle",bed="29",target="0"),NOW+184)
+		self.monitor.update(reading(NOW+185,status="idle",bed="29",target="0"),NOW+185)
+		self.assertEqual(self.kinds(),["complete","cooling"])
+
+	def test_frozen_valid_values_and_outage_debounce(self):
+		frozen=reading(NOW)
+		self.monitor.update(frozen,NOW)
+		self.monitor.update(frozen,NOW+121)
+		self.monitor.update(frozen,NOW+420)
+		self.assertEqual(self.kinds(),[])
+		self.monitor.update(frozen,NOW+421)
+		self.monitor.update(frozen,NOW+465)
+		self.assertEqual(self.kinds(),["offline"])
+		self.monitor.update(reading(NOW+470,status="complete",target="0"),NOW+470)
+		self.assertEqual(self.kinds(),["offline","recovery","complete"])
+
+	def test_stale_bed_value_is_blocked_after_a_gap(self):
+		self.monitor.update(reading(NOW),NOW)
+		self.monitor.update(reading(NOW+1,status="complete",bed="42",target="0"),NOW+1)
+		self.monitor.update(None,NOW+10)
+		snapshot=reading(NOW+190,status="idle",bed="29",target="0")
+		previous=reading(NOW+8,status="idle",bed="29",target="0")
+		snapshot.states[FIELDS["bed_temperature"]]=previous.state("bed_temperature")
+		self.monitor.update(snapshot,NOW+190)
+		self.assertEqual(self.kinds(),["complete"])
+		self.monitor.update(reading(NOW+192,status="idle",bed="28",target="0"),NOW+192)
+		self.assertEqual(self.kinds(),["complete","cooling"])
+
+	def test_startup_snapshot_without_known_job_never_announces_completion(self):
+		self.monitor.update(reading(NOW,status="complete",bed="25",target="0"),NOW)
+		self.assertEqual(self.kinds(),[])
+
+	def test_websocket_preserves_complete_that_immediately_changes_to_idle(self):
+		initial=reading(NOW,bed="28",target="0")
+		self.monitor.update(initial,NOW)
+		client=runtime.HomeAssistant(CONFIG,self.monitor,"test-token")
+		entity=FIELDS["print_status"]
+		for offset,status in ((1,"complete"),(2,"idle")):
+			client._apply(initial.states,{
+				"entity_id":entity,
+				"old_state":initial.states[entity],
+				"new_state":reading(NOW+offset,status=status).states[entity],
+			},NOW+offset)
+		self.monitor.update(initial,NOW+2)
+		self.assertEqual(self.kinds(),["complete","cooling"])
+
+	def test_same_file_can_complete_again_after_observed_second_start(self):
+		for offset,status in enumerate(("printing","complete","idle","preheating","printing","complete")):
+			self.monitor.update(reading(NOW+offset,status=status,task="cc2_same_file"),NOW+offset)
+		self.assertEqual(self.kinds(),["complete","complete"])
+
+	def test_cancel_and_restart_cooling(self):
+		self.monitor.update(reading(NOW),NOW)
+		self.monitor.update(reading(NOW+1,status="stopping"),NOW+1)
+		self.monitor.update(reading(NOW+2,status="complete",bed="25",target="0"),NOW+2)
+		self.assertEqual(self.kinds(),[])
+		self.monitor.update(reading(NOW+3,task="job-2"),NOW+3)
+		self.monitor.update(reading(NOW+4,status="complete",task="job-2",target="0"),NOW+4)
+		self.monitor.close()
+		self.open_monitor()
+		self.monitor.update(reading(NOW+5,status="idle",task="job-2",bed="30",target="60"),NOW+5)
+		self.assertEqual(self.kinds(),["complete"])
+		self.monitor.update(reading(NOW+6,status="idle",task="job-2",bed="30",target="0"),NOW+6)
+		self.assertEqual(self.kinds(),["complete","cooling"])
+		self.monitor.update(reading(NOW+7,status="preheating",task="job-3",bed="30",target="0"),NOW+7)
+		self.assertEqual(self.kinds(),["complete"])
+
+	def test_short_outage_followed_by_idle_does_not_infer_completion(self):
+		self.monitor.update(reading(NOW),NOW)
+		self.monitor.update(None,NOW+5)
+		self.monitor.update(reading(NOW+180,status="idle",bed="29",target="0"),NOW+180)
+		self.assertEqual(self.kinds(),[])
+
+	def test_error_details_repeat_only_after_a_real_clear(self):
+		self.monitor.update(reading(NOW,status="paused",reason="error"),NOW)
+		self.monitor.update(reading(NOW+1,status="paused",reason="filament_runout"),NOW+1)
+		self.monitor.update(reading(NOW+4,status="paused",reason="filament_runout"),NOW+4)
+		self.monitor.update(reading(NOW+5,status="paused",reason="unavailable"),NOW+5)
+		self.monitor.update(reading(NOW+9,status="paused",reason="filament_runout"),NOW+9)
+		self.assertEqual(self.kinds(),["error"])
+		self.monitor.update(reading(NOW+10,status="paused"),NOW+10)
+		self.monitor.update(reading(NOW+13,status="paused"),NOW+13)
+		self.monitor.update(reading(NOW+14,status="paused",reason="filament_runout"),NOW+14)
+		self.monitor.update(reading(NOW+17,status="paused",reason="filament_runout"),NOW+17)
+		self.assertEqual(self.kinds(),["error","error"])
+
+	def test_generic_error_is_upgraded_using_the_same_companion_tag(self):
+		for offset in (0,3):
+			self.monitor.update(reading(NOW+offset,status="error"),NOW+offset)
+		first=self.monitor.due(NOW+3)[0]
+		self.monitor.delivery(first,NOW+3,sent=True)
+		for offset in (4,7):
+			self.monitor.update(reading(NOW+offset,status="error",reason="filament_jam"),NOW+offset)
+		detailed=self.monitor.due(NOW+7)[0]
+		self.assertEqual(first["tag"],detailed["tag"])
+		self.assertIn("filament_jam",detailed["message"])
+
+	def test_error_code_keeps_its_original_spelling(self):
+		for offset in (0,3):
+			self.monitor.update(reading(NOW+offset,status="paused",reason="ERR-X23"),NOW+offset)
+		self.assertIn("ERR-X23",self.monitor.due(NOW+3)[0]["message"])
+
+	def test_completion_and_cooling_queue_is_durable_and_ordered(self):
+		self.monitor.update(reading(NOW),NOW)
+		self.monitor.update(reading(NOW+1,status="complete",bed="28",target="0"),NOW+1)
+		first=self.monitor.due(NOW+1)
+		self.assertEqual([row["kind"] for row in first],["complete"])
+		self.monitor.delivery(first[0],NOW+1,sent=False)
+		self.assertEqual(self.monitor.due(NOW+2),[])
+		self.monitor.close()
+		self.open_monitor()
+		self.monitor.update(reading(NOW+6,status="idle",bed="28",target="0"),NOW+6)
+		retry=self.monitor.due(NOW+6)[0]
+		self.assertEqual(retry["tag"],first[0]["tag"])
+		self.monitor.delivery(retry,NOW+6,sent=True)
+		self.assertEqual([row["kind"] for row in self.monitor.due(NOW+6)],["cooling"])
+
+	def test_write_failure_rolls_back_both_outbox_and_checkpoint(self):
+		self.monitor.update(reading(NOW),NOW)
+		self.monitor.db.execute("""
+			CREATE TRIGGER reject_state BEFORE INSERT ON printer_state
+			BEGIN SELECT RAISE(ABORT,'write failure'); END
+		""")
+		with self.assertRaises(sqlite3.IntegrityError):
+			self.monitor.update(reading(NOW+1,status="complete",bed="28",target="0"),NOW+1)
+		self.assertEqual(self.kinds(),[])
+		self.monitor.db.execute("DROP TRIGGER reject_state")
+		self.monitor.update(reading(NOW+1,status="complete",bed="28",target="0"),NOW+1)
+		self.assertEqual(self.kinds(),["complete","cooling"])
+
+
+class Cc2TransportTests(unittest.IsolatedAsyncioTestCase):
+	async def test_websocket_loss_resync_and_retry_through_supervisor_endpoints(self):
+		with TemporaryDirectory() as directory, closing(Monitor(Path(directory)/"test.sqlite3",CONFIG)) as monitor:
+			first_ping=asyncio.Event()
+			delivered=asyncio.Event()
+			connections=0
+			received=[]
+			failure=[]
+
+			async def core(request):
+				nonlocal connections
+				socket=web.WebSocketResponse()
+				await socket.prepare(request)
+				connections+=1
+				first=connections == 1
+				await socket.send_json({"type":"auth_required"})
+				auth=await socket.receive_json()
+				if auth != {"type":"auth","access_token":"test-token"}:
+					failure.append(auth)
+				await socket.send_json({"type":"auth_ok"})
+				async for frame in socket:
+					msg=frame.json()
+					reply={"id":msg["id"],"type":"result","success":True}
+					if msg["type"] == "get_states":
+						snapshot=reading(time.time(),status="idle" if first else "complete",bed="28",target="0")
+						reply["result"]=list(snapshot.states.values())
+					elif msg["type"] == "ping":
+						if first:
+							first_ping.set()
+							continue
+						reply={"id":msg["id"],"type":"pong"}
+					await socket.send_json(reply)
+					if first and msg["type"] == "get_states":
+						entity=FIELDS["print_status"]
+						update=reading(time.time()+0.001,status="printing").states[entity]
+						await socket.send_json({"id":1,"type":"event","event":{
+							"event_type":"state_changed","data":{
+								"entity_id":entity,"old_state":snapshot.states[entity],"new_state":update,
+							},
+						}})
+				return socket
+
+			async def notify(request):
+				if request.headers.get("Authorization") != "Bearer test-token":
+					failure.append("missing REST token")
+				payload=await request.json()
+				received.append(payload)
+				if len(received) == 1:
+					return web.Response(status=503)
+				if len(received) == 3:
+					delivered.set()
+				return web.json_response([])
+
+			app=web.Application()
+			app.router.add_get("/core/websocket",core)
+			app.router.add_post("/core/api/services/notify/mobile_app_test",notify)
+			async with TestServer(app) as server:
+				host,port=server.host,server.port
+				with patch.multiple(runtime,CORE_WS=f"ws://{host}:{port}/core/websocket",
+				                    CORE_REST=f"http://{host}:{port}/core/api",
+				                    SCAN_INTERVAL=0.025,PING_INTERVAL=0.2,TIMEOUT=0.12):
+					task=asyncio.create_task(runtime.run(CONFIG,monitor,"test-token"))
+					try:
+						await asyncio.wait_for(first_ping.wait(),3)
+						await asyncio.wait_for(delivered.wait(),10)
+					finally:
+						task.cancel()
+						await asyncio.gather(task,return_exceptions=True)
+			self.assertFalse(failure)
+			self.assertGreaterEqual(connections,2)
+			self.assertEqual(len(received),3)
+			self.assertEqual(received[0]["data"]["tag"],received[1]["data"]["tag"])
+			self.assertIn("druk zakończony",received[1]["title"])
+			self.assertIn("gotowy do odebrania",received[2]["title"])

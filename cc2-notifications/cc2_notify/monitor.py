@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from .model import ACTIVE,CANCELED,ERROR_TEXT,GENERIC,QUIET,Config,Reading
+
+
+LOG=logging.getLogger(__name__)
+TITLE="Drukarka 3D CC2"
+ERROR_SETTLE_SECONDS=3
+
+
+def same_job(job: dict[str,Any],reading: Reading) -> bool:
+	task_id=reading.text("task_id")
+	file_name=reading.text("file_name")
+	if task_id and job["task_id"]:
+		if task_id == job["task_id"]:
+			return not (file_name and job["file_name"] and file_name != job["file_name"])
+		# Elegoo Printer 2.17.0 can synthesize cc2_<hash> from the file name.
+		# Python salts that hash on each Home Assistant Core startup.
+		if not any(item.startswith("cc2_") for item in (task_id,job["task_id"])):
+			return False
+	return bool(file_name and file_name == job["file_name"])
+
+
+class Monitor:
+	def __init__(self,path: Path,config: Config) -> None:
+		self.config=config
+		self.printer=config.entities["print_status"]
+		self.db=sqlite3.connect(path)
+		self.db.row_factory=sqlite3.Row
+		self.db.executescript("""
+			CREATE TABLE IF NOT EXISTS printer_state (
+				printer TEXT PRIMARY KEY, payload TEXT NOT NULL
+			);
+			CREATE TABLE IF NOT EXISTS outbox (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				printer TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL,
+				tag TEXT NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,
+				attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL,
+				UNIQUE (printer,target,tag)
+			);
+		""")
+		row=self.db.execute("SELECT payload FROM printer_state WHERE printer=?",(self.printer,)).fetchone()
+		self.state=json.loads(row["payload"]) if row else {}
+		self.cooling_safe=False
+		self.error_candidate: tuple[str,float] | None=None
+		with self.db:
+			placeholders=",".join("?" for _ in config.targets)
+			self.db.execute(
+				f"DELETE FROM outbox WHERE printer=? AND target NOT IN ({placeholders})",
+				(self.printer,*config.targets),
+			)
+
+	def close(self) -> None:
+		self.db.close()
+
+	def _save(self,before: str) -> None:
+		payload=json.dumps(self.state,ensure_ascii=False)
+		if payload != before:
+			self.db.execute(
+				"INSERT OR REPLACE INTO printer_state (printer,payload) VALUES (?,?)",
+				(self.printer,payload),
+			)
+
+	def _enqueue(self,kind: str,key: str,title: str,message: str,now: float) -> None:
+		self.db.executemany("""
+			INSERT OR IGNORE INTO outbox (printer,target,kind,tag,title,message,due)
+			VALUES (?,?,?,?,?,?,?)
+		""",((self.printer,target,kind,f"cc2-{kind}-{key}",f"{TITLE} - {title}",message,now)
+		     for target in self.config.targets))
+		LOG.info("Dodano powiadomienie do kolejki: %s",kind)
+
+	def _cancel_cooling(self) -> None:
+		self.state.pop("cooling",None)
+		self.state.pop("temperature_invalid",None)
+		self.db.execute("DELETE FROM outbox WHERE printer=? AND kind='cooling'",(self.printer,))
+		self.cooling_safe=False
+
+	def _has_pending_cooling(self) -> bool:
+		cooling=self.state.get("cooling")
+		if not cooling:
+			return False
+		if not cooling.get("queued"):
+			return True
+		return self.db.execute(
+			"SELECT 1 FROM outbox WHERE printer=? AND kind='cooling' LIMIT 1",(self.printer,),
+		).fetchone() is not None
+
+	def _gap(self,now: float,reason: str,monitoring: bool) -> None:
+		if not self.state.get("gap"):
+			self.state["gap"]={"since":now,"key":uuid4().hex,"reason":reason}
+			LOG.warning("Wstrzymano ocenę stanu CC2: %s",reason)
+		gap=self.state["gap"]
+		if monitoring:
+			self.state["bed_after"]=max(self.state.get("bed_after",0),gap["since"])
+		seconds=self.config.offline_after
+		if monitoring and seconds and not gap.get("alerted") and now-gap["since"] >= seconds:
+			self._enqueue("offline",gap["key"],"utrata telemetrii",
+				f"Od co najmniej {seconds} s nie można potwierdzić stanu drukarki. {gap['reason']}.",now)
+			gap["alerted"]=True
+		self.cooling_safe=False
+		self.error_candidate=None
+
+	def _job(self,reading: Reading,now: float) -> None:
+		status=reading.status
+		job=self.state.get("job")
+		if status in ACTIVE:
+			self.state["working"]=True
+			if self.state.get("cooling"):
+				self._cancel_cooling()
+			task_id=reading.text("task_id")
+			file_name=reading.text("file_name")
+			if job and (not (task_id or file_name) or same_job(job,reading)):
+				job["task_id"]=task_id or job["task_id"]
+				job["file_name"]=file_name or job["file_name"]
+			elif task_id or file_name:
+				self.state["job"]={
+					"key":uuid4().hex,"task_id":task_id,"file_name":file_name,
+				}
+			return
+		if status in (QUIET | CANCELED):
+			self.state.pop("working",None)
+		if status in CANCELED:
+			self.state.pop("job",None)
+			if self.state.get("cooling"):
+				self._cancel_cooling()
+		elif status == "complete" and job and same_job(job,reading):
+			self.state.pop("job")
+			self.state["cooling"]=job
+			name=reading.text("file_name") or job["file_name"] or "nieznany"
+			job["file_name"]=reading.text("file_name") or job["file_name"]
+			self._enqueue("complete",job["key"],"druk zakończony",
+				f"Plik: {name}. Druk zakończony pomyślnie. Oczekiwanie na ostygnięcie stołu.",now)
+		elif status == "idle":
+			if self.state.pop("job",None):
+				LOG.info("Drukarka wróciła do idle bez potwierdzenia zakończenia śledzonego druku")
+
+	def _errors(self,reading: Reading,now: float) -> None:
+		code=reading.error
+		if code is None:
+			self.error_candidate=None
+			return
+		episode=self.state.get("error")
+		if episode and code == episode["code"]:
+			self.error_candidate=None
+			return
+		if episode and episode["code"].lower() not in GENERIC and code.lower() in GENERIC:
+			# The detail entity can clear while the generic state is still asserted.
+			self.error_candidate=None
+			return
+		if not self.error_candidate or self.error_candidate[0] != code:
+			self.error_candidate=(code,now)
+			return
+		if now-self.error_candidate[1] < ERROR_SETTLE_SECONDS:
+			return
+		self.error_candidate=None
+		if not code:
+			self.state.pop("error",None)
+			return
+		key=episode["key"] if episode and episode["code"].lower() in GENERIC else uuid4().hex
+		self.state["error"]={"key":key,"code":code}
+		description=ERROR_TEXT.get(code.lower(),"Błąd drukarki")
+		# Keep the Companion tag when a generic error gains a detailed reason.
+		self.db.execute("DELETE FROM outbox WHERE printer=? AND tag=?",(self.printer,f"cc2-error-{key}"))
+		self._enqueue("error",key,"błąd",f"{description} ({code}). Sprawdź drukarkę.",now)
+
+	def update(self,reading: Reading | None,now: float,*,job_only: bool=False) -> None:
+		before=json.dumps(self.state,ensure_ascii=False)
+		candidate=self.error_candidate
+		try:
+			with self.db:
+				self._update(reading,now,job_only)
+				self._save(before)
+		except sqlite3.Error:
+			self.state=json.loads(before)
+			self.error_candidate=candidate
+			self.cooling_safe=False
+			raise
+
+	def _update(self,reading: Reading | None,now: float,job_only: bool) -> None:
+		self.cooling_safe=False
+		monitoring=bool(self.state.get("working") or self.state.get("job") or self._has_pending_cooling())
+		if reading is None:
+			self._gap(now,"Brak połączenia z Home Assistant",monitoring)
+			return
+		bed,target=reading.heat
+		monitoring=monitoring or reading.status in ACTIVE
+		if not reading.status:
+			self._gap(now,"Encja statusu druku jest niedostępna",monitoring)
+			return
+		if monitoring and now-reading.changed > self.config.stale_after:
+			self._gap(now,"Wartości telemetrii drukarki przestały się zmieniać",monitoring)
+			return
+		gap=self.state.get("gap")
+		if gap:
+			if monitoring and reading.changed < gap["since"]:
+				self._gap(now,gap["reason"],monitoring)
+				return
+			self.state.pop("gap")
+			LOG.info("Odebrano bieżącą telemetrię CC2")
+			if gap.get("alerted"):
+				self._enqueue("recovery",gap["key"],"telemetria wróciła",
+					"Home Assistant znów odbiera dane drukarki.",now)
+		self._job(reading,now)
+		if job_only:
+			return
+		self._errors(reading,now)
+		cooling=self.state.get("cooling")
+		if not cooling:
+			if not self.state.get("job"):
+				self.state.pop("bed_after",None)
+			return
+		if bed is None or target is None:
+			if not self.state.get("temperature_invalid"):
+				self.state["temperature_invalid"]=True
+				self.state["bed_after"]=max(self.state.get("bed_after",0),now)
+				LOG.warning("Wstrzymano powiadomienie o odbiorze. Brak prawidłowej temperatury stołu.")
+			return
+		self.state.pop("temperature_invalid",None)
+		if reading.text("task_id") and cooling["task_id"] and not same_job(cooling,reading):
+			self._cancel_cooling()
+			return
+		self.cooling_safe=(
+			reading.status in QUIET and target == 0 and bed <= self.config.threshold
+			and reading.bed_changed >= self.state.get("bed_after",0)
+			and (cooling.get("queued") or now-reading.bed_changed <= self.config.stale_after)
+			and now-reading.changed <= self.config.stale_after
+		)
+		if self.cooling_safe and not cooling.get("queued"):
+			cooling["queued"]=True
+			self._enqueue("cooling",cooling["key"],"wydruk gotowy do odebrania",
+				f"Plik: {cooling['file_name'] or 'nieznany'}. Stół ostygł do {bed:g}°C.",now)
+
+	def due(self,now: float) -> list[sqlite3.Row]:
+		with closing(self.db.execute("""
+			SELECT item.* FROM outbox AS item WHERE item.printer=? AND item.due<=? AND (
+				item.kind!='cooling' OR (? AND NOT EXISTS (
+					SELECT 1 FROM outbox AS prior WHERE prior.printer=item.printer AND prior.target=item.target
+					AND prior.tag=replace(item.tag,'cc2-cooling-','cc2-complete-')
+				))
+			) ORDER BY item.id LIMIT 20
+		""",(self.printer,now,self.cooling_safe))) as rows:
+			return rows.fetchall()
+
+	def delivery(self,row: sqlite3.Row,now: float,*,sent: bool) -> None:
+		with self.db:
+			if sent:
+				self.db.execute("DELETE FROM outbox WHERE id=?",(row["id"],))
+			else:
+				delay=min(300,5*2**min(row["attempts"],6))
+				self.db.execute("UPDATE outbox SET attempts=attempts+1,due=? WHERE id=?",(now+delay,row["id"]))
