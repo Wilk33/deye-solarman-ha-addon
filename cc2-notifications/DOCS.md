@@ -1,6 +1,19 @@
-# CC2 Notifications 0.1.0
+# CC2 Notifications 0.2.0
 
 Aplikacja korzysta z lokalnej integracji Elegoo Printer w Home Assistant. Logika powiadomień działa w aplikacji HAOS, bez przepływu Node-RED. Jedna instancja monitoruje jedną drukarkę i może powiadamiać kilka telefonów.
+
+## Powiadomienia
+
+| Zdarzenie | Dzwonek Home Assistant | Telefon |
+|---|---|---|
+| Zakończenie druku | Powiadomienie o przejściu do chłodzenia | |
+| Wydruk gotowy do odbioru | Powiadomienie | Powiadomienie Companion |
+| Awaria podczas druku | Powiadomienie z tytułem **ALARM** | Powiadomienie Companion |
+| Ostrzeżenie drukarki, np. kończący się filament | Powiadomienie | |
+| Utrata telemetrii podczas monitorowania | Powiadomienie z tytułem **ALARM** po ustawionym czasie | |
+| Powrót telemetrii po alarmie | Powiadomienie | |
+
+Wpisy trafiają do dzwonka przez `persistent_notification.create`. Home Assistant udostępnia tytuł, treść i identyfikator wpisu. Słowo **ALARM** w tytule wyróżnia awarię lub dłuższą przerwę. Aplikacja przenosi oczekujące wpisy z 0.1.0 do właściwych kanałów przy pierwszym uruchomieniu po aktualizacji.
 
 ## Instalacja
 
@@ -20,11 +33,12 @@ Aplikacja korzysta z lokalnej integracji Elegoo Printer w Home Assistant. Logika
 | `target_bed_temperature` | Encja zadanej temperatury stołu w °C. Aplikacja oczekuje liczbowego zera przy wyłączonej grzałce. |
 | `print_error_reason` | Encja **Print Error Reason**, preferowane źródło przyczyny |
 | `print_error` | Encja **Print Error**, dodatkowe źródło kodu. Warto włączyć obie encje błędów. |
-| `notification_targets` | Lista pełnych akcji `notify.mobile_app_...`. Wymagany co najmniej jeden cel. |
+| `notification_targets` | Opcjonalna lista pełnych akcji `notify.mobile_app_...` do powiadomień o odbiorze i awarii druku |
+| `percent_complete`, `current_layer`, `total_layers` | Encje postępu i warstw. Puste pola używają standardowych sufiksów Elegoo Printer przy prefiksie z Task ID, nazwy pliku lub temperatury stołu. Ustaw ręcznie, jeśli encje zostały przemianowane. |
 | `telemetry_entities` | Opcjonalna lista dodatkowych encji zmieniających się podczas druku, np. Percent Complete, Current Layer i aktualna temperatura dyszy |
 | `cooling_threshold_c` | Domyślnie 30°C. Dopasuj próg do używanego materiału i powierzchni. |
 | `stale_after_seconds` | Domyślnie 120 s bez zmiany ważnej wartości podczas druku lub oczekiwania na odbiór |
-| `offline_alert_after_seconds` | Domyślnie 300 s od stwierdzenia przerwy w telemetrii. `0` wyłącza powiadomienia o przerwie i powrocie. |
+| `offline_alert_after_seconds` | Domyślnie 300 s od stwierdzenia przerwy w telemetrii. `0` wyłącza wpisy w dzwonku o przerwie i powrocie. |
 
 Identyfikatory zależą od instalacji. W **Narzędzia deweloperskie > Szablon** można odczytać identyfikatory i wartości encji po unikalnym fragmencie identyfikatora urządzenia.
 
@@ -34,24 +48,32 @@ Identyfikatory zależą od instalacji. W **Narzędzia deweloperskie > Szablon** 
 {% endfor %}
 ```
 
+## Rozpoznawanie końca druku
+
+Aplikacja przyjmuje `complete` dla śledzonego zadania. Obsługuje też bezpośrednie przejście do `idle`. W tym przypadku zapamiętuje podczas `printing` zgodne dane o końcowych warstwach i postępie: ostatnią warstwę przy co najmniej 99% albo przedostatnią warstwę przy 100%. Po przejściu do `idle` czeka 4 s na dodatkowe stany i wymaga wyłączonej grzałki stołu. Anulowanie, aktywna awaria, utrata wiarygodnej telemetrii lub wskazanie innego zadania przerywają tę ścieżkę.
+
+Czas końca wyświetlany przez Elegoo Printer jest szacunkiem z pozostałego czasu drukowania. Jeśli dostępne dane kończą się na samym `idle`, wynik wydruku pozostaje niepotwierdzony.
+
 ## Zachowanie przy przerwie w komunikacji
 
 - **HAOS lub WebSocket** - ping aplikacyjny wykrywa także otwarte połączenie bez odpowiedzi. Każde ponowne połączenie odtwarza subskrypcję i pobiera pełny zestaw bieżących stanów encji.
 - **Drukarka lub integracja Elegoo** - niedostępny Print Status albo brak zmian obserwowanych wartości podczas druku lub chłodzenia wstrzymuje ocenę. Po powrocie telemetrii aplikacja porównuje aktualny status z zapisanym zadaniem. Jeśli po całej przerwie widać tylko `idle`, wynik wydruku pozostaje niepotwierdzony.
 - **Ostygnięcie** - wymaga zakończenia śledzonego zadania, wiarygodnego pomiaru temperatury stołu, wyłączonej grzałki i braku kolejnego druku. Po wykrytej przerwie w trakcie monitorowania wymagany jest pomiar stołu ze znacznikiem zmiany od początku przerwy. Aplikacja odracza powiadomienie, gdy HAOS wciąż pokazuje poprzednią wartość. Potwierdzone rozpoczęcie następnego zadania usuwa oczekujące powiadomienie o odbiorze poprzedniego.
 - **Błędy** - ogólny sygnał czeka krótko na szczegółową przyczynę. Zmiana przyczyny jest zgłaszana, a powrót tego samego błędu po jego ustąpieniu tworzy nowe powiadomienie. Nieznana wartość udostępniona jako kod trafia do treści. Jeżeli integracja zastąpi surowy kod wartością `unrecognized`, aplikacja dysponuje tylko tą wartością.
-- **Restart i wysyłka** - stan zadania oraz powiadomienia oczekujące na wysłanie są w bazie SQLite w `/data`. Czas oczekiwania na ponowienie rośnie do 5 min. Powtórzenie używa tego samego tagu Companion. Odpowiedź HTTP potwierdza przyjęcie akcji przez HA, a w razie utraty odpowiedzi telefon może dostać ponowny sygnał. Tag pozwala Companion zastąpić poprzedni wpis.
+- **Restart i wysyłka** - stan zadania oraz powiadomienia oczekujące na wysłanie są w bazie SQLite w `/data`. Czas oczekiwania na ponowienie rośnie do 5 min. Powtórzenie używa tego samego identyfikatora wpisu w HA albo tagu Companion. Odpowiedź HTTP potwierdza przyjęcie akcji przez HA, a w razie utraty odpowiedzi telefon może dostać ponowny sygnał. Tag pozwala Companion zastąpić poprzedni wpis.
 
 Zawieszenie wykrywane po braku zmian telemetrii jest oceną na podstawie encji. Bardzo stabilne temperatury lub długie wstrzymanie mogą wydłużyć oczekiwanie na świeży stan albo uruchomić alert. Integracja Elegoo obsługuje własne połączenie z CC2, a aplikacja może zweryfikować tylko dane, które integracja udostępnia Home Assistant. Powiadomienia o przerwie dotyczą drukowania i oczekiwania na odbiór. Wyłączenie bezczynnej drukarki może pojawić się w logu.
 
 ## Próba odbiorcza na HAOS
 
-Sprawdź na małym wydruku trzy powiadomienia. Dla próby komunikacji najpierw potwierdź, że dodatek widzi aktywne zadanie. Zasymuluj kilkuminutową utratę dostępu HAOS do telemetrii drukarki w trakcie druku lub chłodzenia. Zweryfikuj, że w tym czasie nie przychodzi komunikat o odbiorze i że po powrocie aktualnego pomiaru aplikacja kontynuuje właściwe zadanie. Zrestartuj aplikację podczas chłodzenia i potwierdź, że powiadomienie o zakończeniu się nie powtarza.
+Na małym wydruku sprawdź wpis o zakończeniu w dzwonku i powiadomienie na telefon po ostygnięciu stołu. Zasymuluj kilkuminutową utratę telemetrii podczas druku lub chłodzenia i sprawdź, czy aplikacja wznawia monitorowanie po powrocie aktualnego pomiaru. Zrestartuj aplikację podczas chłodzenia i potwierdź, że wpis o zakończeniu się nie powtarza.
 
 ## Źródła
 
 - [Elegoo Printer v2.17.0 - mapowanie stanów CC2 i identyfikator zadania](https://github.com/danielcherubini/elegoo-homeassistant/blob/v2.17.0/custom_components/elegoo_printer/cc2/models.py)
 - [Elegoo Printer v2.17.0 - dostępność encji i ponowne połączenie](https://github.com/danielcherubini/elegoo-homeassistant/blob/v2.17.0/custom_components/elegoo_printer/coordinator.py)
+- [Elegoo Printer v2.17.0 - szacowanie czasu zakończenia](https://github.com/danielcherubini/elegoo-homeassistant/blob/v2.17.0/custom_components/elegoo_printer/sdcp/models/printer.py#L588)
+- [Home Assistant - powiadomienia trwałe w dzwonku](https://www.home-assistant.io/integrations/persistent_notification/)
 - [Home Assistant - komunikacja aplikacji przez Supervisor](https://developers.home-assistant.io/docs/apps/communication/)
 - [Home Assistant - instalacja lokalnej aplikacji](https://contributors.home-assistant.io/apps/first-app/)
 - [Home Assistant - WebSocket API](https://developers.home-assistant.io/docs/api/websocket/)

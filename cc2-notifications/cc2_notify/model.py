@@ -12,7 +12,9 @@ LOG=logging.getLogger(__name__)
 ENTITY_FIELDS=(
 	"print_status","task_id","file_name","bed_temperature","target_bed_temperature",
 	"print_error_reason","print_error",
+	"percent_complete","current_layer","total_layers",
 )
+PROGRESS_FIELDS=("percent_complete","current_layer","total_layers")
 REQUIRED_FIELDS=("print_status","bed_temperature","target_bed_temperature")
 ENTITY_ID=re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 NOTIFY_ACTION=re.compile(r"^notify\.mobile_app_[a-z0-9_]+$")
@@ -28,6 +30,7 @@ QUIET={"complete","idle"}
 NO_ERROR={"0","ok","no_error","normal","success","none"}
 MISSING_ERROR=MISSING-NO_ERROR
 GENERIC={"error","unrecognized"}
+WARNINGS={"filament_about_to_runout","camera_error","network_error","server_connect_failed","disconnect_app"}
 ERROR_TEXT={
 	"filament_runout":"Brak filamentu",
 	"filament_about_to_runout":"Kończy się filament",
@@ -58,6 +61,13 @@ class Config:
 			missing.append("task_id lub file_name")
 		if missing:
 			raise ValueError("Uzupełnij opcje "+", ".join(missing))
+		for field in ("task_id","file_name","bed_temperature"):
+			entity=entities[field]
+			if entity.startswith("sensor.") and entity.endswith(f"_{field}"):
+				prefix=entity.removesuffix(field)
+				for name in PROGRESS_FIELDS:
+					entities[name]=entities[name] or prefix+name
+				break
 		telemetry=tuple(dict.fromkeys(str(item).strip() for item in options.get("telemetry_entities",[])))
 		targets=tuple(dict.fromkeys(str(item).strip() for item in options.get("notification_targets",[])))
 		if any(not ENTITY_ID.fullmatch(entity) for entity in (*filter(None,entities.values()),*telemetry)):
@@ -65,8 +75,8 @@ class Config:
 		mapped=[entity for entity in entities.values() if entity]
 		if len(mapped) != len(set(mapped)):
 			raise ValueError("Każde pole encji CC2 musi wskazywać inną encję")
-		if not targets or any(not NOTIFY_ACTION.fullmatch(target) for target in targets):
-			raise ValueError("Ustaw co najmniej jedną akcję notify.mobile_app_... w notification_targets")
+		if any(not NOTIFY_ACTION.fullmatch(target) for target in targets):
+			raise ValueError("W notification_targets użyj akcji notify.mobile_app_...")
 		if not (entities["print_error"] or entities["print_error_reason"]):
 			LOG.warning("Brak encji błędów. Aplikacja będzie widziała tylko Print Status = error.")
 		return cls(
@@ -113,6 +123,29 @@ class Reading:
 	def text(self,field: str) -> str:
 		return value(self.state(field))
 
+	def changed_at(self,field: str) -> float:
+		return timestamp((self.state(field) or {}).get("last_changed"))
+
+	def number(self,field: str) -> float:
+		try:
+			return float(self.text(field))
+		except ValueError:
+			return math.nan
+
+	def final_layers_at(self,after: float) -> float:
+		"""Track end-of-print evidence before the CC2 clears job sensors at idle."""
+		progress=self.number("percent_complete")
+		current=self.number("current_layer")
+		total=self.number("total_layers")
+		if not total.is_integer() or not current.is_integer() or not 1 <= current <= total:
+			return 0
+		if not (current == total and 99 <= progress <= 100 or current == total-1 and progress == 100):
+			return 0
+		observed=min(self.changed_at("percent_complete"),self.changed_at("current_layer"))
+		if observed < after:
+			return 0
+		return max(self.changed_at("percent_complete"),self.changed_at("current_layer"))
+
 	@property
 	def status(self) -> str:
 		return self.text("print_status").lower()
@@ -127,7 +160,7 @@ class Reading:
 
 	@property
 	def changed(self) -> float:
-		fields=("bed_temperature","target_bed_temperature","print_status","print_error","print_error_reason")
+		fields=("bed_temperature","target_bed_temperature","print_status","print_error","print_error_reason",*PROGRESS_FIELDS)
 		entities={self.config.entities.get(field,"") for field in fields} | set(self.config.telemetry)
 		return max(
 			(timestamp(state.get("last_changed")) for key,state in self.states.items() if key in entities and value(state)),
@@ -137,14 +170,16 @@ class Reading:
 	@property
 	def error(self) -> str | None:
 		"""None means at least one configured source is unknown and no error is proven."""
-		sources=[
-			str((self.state(field) or {}).get("state","")).strip()
+		sources={
+			field:str((self.state(field) or {}).get("state","")).strip()
 			for field in ("print_error_reason","print_error") if self.config.entities.get(field)
-		]
-		errors=[code for code in sources if code.lower() not in (MISSING | NO_ERROR)]
+		}
+		errors=[code for code in sources.values() if code.lower() not in (MISSING | NO_ERROR)]
 		specific=next((code for code in errors if code.lower() not in GENERIC),"")
 		if specific:
 			return specific
-		if errors or self.status == "error":
+		if errors or self.status in {"error","failed"}:
 			return errors[0] if errors else "error"
-		return None if any(code.lower() in MISSING_ERROR for code in sources) else ""
+		if sources.get("print_error_reason","").lower() == "unknown" and sources.get("print_error","").lower() in NO_ERROR:
+			return ""
+		return None if any(code.lower() in MISSING_ERROR for code in sources.values()) else ""

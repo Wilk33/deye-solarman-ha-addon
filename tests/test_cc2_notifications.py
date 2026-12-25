@@ -19,19 +19,21 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"cc2-notifications"))
 from cc2_notify import runtime
 from cc2_notify.model import Config,Reading
-from cc2_notify.monitor import Monitor
+from cc2_notify.monitor import HA_NOTIFICATION,Monitor
 
 
 FIELDS={field:f"sensor.cc2_{field}" for field in (
 	"print_status","task_id","file_name","bed_temperature","target_bed_temperature","print_error","print_error_reason",
+	"percent_complete","current_layer","total_layers",
 )}
 CONFIG=Config.from_options({**FIELDS,"notification_targets":["notify.mobile_app_test"]})
 NOW=1_800_000_000
 
 
-def reading(at,status="printing",bed="60",target="60",task="job-1",reason="ok",error="none"):
+def reading(at,status="printing",bed="60",target="60",task="job-1",reason="ok",error="none",
+            progress="10",layer="3",total="30",file_name="test.gcode"):
 	timestamp=datetime.fromtimestamp(at,timezone.utc).isoformat()
-	values=(status,task,"test.gcode",bed,target,error,reason)
+	values=(status,task,file_name,bed,target,error,reason,progress,layer,total)
 	return Reading({
 		entity:{"entity_id":entity,"state":state,"last_changed":timestamp,"last_updated":timestamp}
 		for entity,state in zip(FIELDS.values(),values,strict=True)
@@ -50,7 +52,12 @@ class Cc2MonitorTests(unittest.TestCase):
 		self.addCleanup(self.monitor.close)
 
 	def kinds(self):
-		return [row["kind"] for row in self.monitor.db.execute("SELECT kind FROM outbox ORDER BY id")]
+		return [row["kind"] for row in self.monitor.db.execute("SELECT kind FROM outbox GROUP BY tag ORDER BY MIN(id)")]
+
+	def targets(self,kind):
+		return {
+			row["target"] for row in self.monitor.db.execute("SELECT target FROM outbox WHERE kind=?",(kind,))
+		}
 
 	def test_short_gap_preserves_job_and_rejects_missing_temperature(self):
 		self.monitor.update(reading(NOW),NOW)
@@ -74,6 +81,8 @@ class Cc2MonitorTests(unittest.TestCase):
 		self.assertEqual(self.kinds(),["offline"])
 		self.monitor.update(reading(NOW+470,status="complete",target="0"),NOW+470)
 		self.assertEqual(self.kinds(),["offline","recovery","complete"])
+		for kind in self.kinds():
+			self.assertEqual(self.targets(kind),{HA_NOTIFICATION})
 
 	def test_stale_bed_value_is_blocked_after_a_gap(self):
 		self.monitor.update(reading(NOW),NOW)
@@ -127,10 +136,76 @@ class Cc2MonitorTests(unittest.TestCase):
 		self.assertEqual(self.kinds(),["complete"])
 
 	def test_short_outage_followed_by_idle_does_not_infer_completion(self):
-		self.monitor.update(reading(NOW),NOW)
+		self.monitor.update(reading(NOW,progress="100",layer="30"),NOW)
 		self.monitor.update(None,NOW+5)
 		self.monitor.update(reading(NOW+180,status="idle",bed="29",target="0"),NOW+180)
+		self.monitor.update(reading(NOW+185,status="idle",bed="29",target="0"),NOW+185)
 		self.assertEqual(self.kinds(),[])
+
+	def test_final_layers_then_idle_with_cleared_task_fields_allows_pickup(self):
+		self.monitor.update(reading(NOW),NOW)
+		self.monitor.update(reading(NOW+40,progress="99",layer="30"),NOW+40)
+		idle=reading(NOW+43,status="idle",task="",file_name="",progress="unknown",layer="0",total="unknown",
+		             target="0",bed="45",reason="unknown")
+		self.monitor.update(idle,NOW+43)
+		self.assertEqual(self.kinds(),[])
+		self.monitor.update(idle,NOW+47)
+		self.assertEqual(self.kinds(),["complete"])
+		self.assertEqual(self.targets("complete"),{HA_NOTIFICATION})
+		self.monitor.update(reading(NOW+90,status="idle",bed="30",target="0",task="",file_name=""),NOW+90)
+		self.assertEqual(self.targets("cooling"),{HA_NOTIFICATION,"notify.mobile_app_test"})
+
+	def test_complete_is_preserved_when_job_fields_are_cleared_first(self):
+		self.monitor.update(reading(NOW),NOW)
+		self.monitor.update(reading(NOW+5,status="complete",task="",file_name="",target="0"),NOW+5)
+		self.assertEqual(self.kinds(),["complete"])
+
+	def test_idle_after_preheat_or_mid_print_does_not_signal_success(self):
+		for offset,status in ((0,"preheating"),(1,"idle"),(6,"idle"),(7,"printing"),(8,"idle"),(13,"idle")):
+			self.monitor.update(reading(NOW+offset,status=status,target="0"),NOW+offset)
+		self.assertEqual(self.kinds(),[])
+
+	def test_late_cancel_near_last_layer_removes_candidate(self):
+		for offset,status in ((0,"printing"),(1,"idle"),(2,"stopped"),(8,"idle")):
+			self.monitor.update(reading(NOW+offset,status=status,progress="100",layer="30",target="0"),NOW+offset)
+		self.assertEqual(self.kinds(),[])
+
+	def test_idle_from_another_task_does_not_confirm_success(self):
+		self.monitor.update(reading(NOW,progress="100",layer="30"),NOW)
+		for offset in (2,7):
+			self.monitor.update(reading(NOW+offset,status="idle",task="job-2",target="0"),NOW+offset)
+		self.assertEqual(self.kinds(),[])
+
+	def test_native_bell_only_for_nonblocking_warnings(self):
+		for offset in (0,3):
+			self.monitor.update(reading(NOW+offset,reason="filament_about_to_runout"),NOW+offset)
+		self.assertEqual(self.targets("error"),{HA_NOTIFICATION})
+
+	def test_native_bell_and_mobile_for_filament_failure_during_print(self):
+		for offset in (0,3):
+			self.monitor.update(reading(NOW+offset,status="paused",reason="filament_runout"),NOW+offset)
+		self.assertEqual(self.targets("error"),{HA_NOTIFICATION,"notify.mobile_app_test"})
+
+	def test_brief_failed_transition_is_delivered_as_print_failure(self):
+		start=reading(NOW)
+		self.monitor.update(start,NOW)
+		client=runtime.HomeAssistant(CONFIG,self.monitor,"test-token")
+		entity=FIELDS["print_status"]
+		for offset,status in ((1,"failed"),(2,"idle")):
+			client._apply(start.states,{
+				"entity_id":entity,
+				"old_state":start.states[entity],
+				"new_state":reading(NOW+offset,status=status).states[entity],
+			},NOW+offset)
+		self.assertEqual(self.targets("error"),{HA_NOTIFICATION,"notify.mobile_app_test"})
+
+	def test_progress_entities_default_to_printer_prefix(self):
+		options={field:entity for field,entity in FIELDS.items() if field not in ("percent_complete","current_layer","total_layers")}
+		config=Config.from_options(options)
+		self.assertEqual(config.entities["percent_complete"],"sensor.cc2_percent_complete")
+		self.assertEqual(config.entities["current_layer"],"sensor.cc2_current_layer")
+		self.assertEqual(config.entities["total_layers"],"sensor.cc2_total_layers")
+		self.assertEqual(config.targets,())
 
 	def test_error_details_repeat_only_after_a_real_clear(self):
 		self.monitor.update(reading(NOW,status="paused",reason="error"),NOW)
@@ -165,8 +240,11 @@ class Cc2MonitorTests(unittest.TestCase):
 		self.monitor.update(reading(NOW),NOW)
 		self.monitor.update(reading(NOW+1,status="complete",bed="28",target="0"),NOW+1)
 		first=self.monitor.due(NOW+1)
-		self.assertEqual([row["kind"] for row in first],["complete"])
+		self.assertEqual([(row["kind"],row["target"]) for row in first],[
+			("complete",HA_NOTIFICATION),("cooling","notify.mobile_app_test"),
+		])
 		self.monitor.delivery(first[0],NOW+1,sent=False)
+		self.monitor.delivery(first[1],NOW+1,sent=True)
 		self.assertEqual(self.monitor.due(NOW+2),[])
 		self.monitor.close()
 		self.open_monitor()
@@ -175,6 +253,24 @@ class Cc2MonitorTests(unittest.TestCase):
 		self.assertEqual(retry["tag"],first[0]["tag"])
 		self.monitor.delivery(retry,NOW+6,sent=True)
 		self.assertEqual([row["kind"] for row in self.monitor.due(NOW+6)],["cooling"])
+
+	def test_previous_version_queue_migrates_to_bell_once(self):
+		with self.monitor.db:
+			self.monitor.db.execute("PRAGMA user_version=0")
+			self.monitor.db.executemany("""
+				INSERT INTO outbox (printer,target,kind,tag,title,message,due) VALUES (?,?,?,?,?,?,?)
+			""",[(self.monitor.printer,"notify.mobile_app_test",kind,f"cc2-{kind}-old","title","message",NOW)
+			     for kind in ("complete","offline","recovery","error","cooling")])
+		self.monitor.close()
+		self.open_monitor()
+		for kind in ("complete","offline","recovery","error"):
+			self.assertEqual(self.targets(kind),{HA_NOTIFICATION})
+		self.assertEqual(self.targets("cooling"),{HA_NOTIFICATION,"notify.mobile_app_test"})
+		ha_end=next(row for row in self.monitor.due(NOW) if row["kind"] == "complete")
+		self.monitor.delivery(ha_end,NOW,sent=True)
+		self.monitor.close()
+		self.open_monitor()
+		self.assertEqual(self.targets("complete"),set())
 
 	def test_write_failure_rolls_back_both_outbox_and_checkpoint(self):
 		self.monitor.update(reading(NOW),NOW)
@@ -236,16 +332,17 @@ class Cc2TransportTests(unittest.IsolatedAsyncioTestCase):
 				if request.headers.get("Authorization") != "Bearer test-token":
 					failure.append("missing REST token")
 				payload=await request.json()
-				received.append(payload)
+				received.append((request.path,payload))
 				if len(received) == 1:
 					return web.Response(status=503)
-				if len(received) == 3:
+				if len(received) == 4:
 					delivered.set()
 				return web.json_response([])
 
 			app=web.Application()
 			app.router.add_get("/core/websocket",core)
 			app.router.add_post("/core/api/services/notify/mobile_app_test",notify)
+			app.router.add_post("/core/api/services/persistent_notification/create",notify)
 			async with TestServer(app) as server:
 				host,port=server.host,server.port
 				with patch.multiple(runtime,CORE_WS=f"ws://{host}:{port}/core/websocket",
@@ -260,7 +357,11 @@ class Cc2TransportTests(unittest.IsolatedAsyncioTestCase):
 						await asyncio.gather(task,return_exceptions=True)
 			self.assertFalse(failure)
 			self.assertGreaterEqual(connections,2)
-			self.assertEqual(len(received),3)
-			self.assertEqual(received[0]["data"]["tag"],received[1]["data"]["tag"])
-			self.assertIn("druk zakończony",received[1]["title"])
-			self.assertIn("gotowy do odebrania",received[2]["title"])
+			bell=[payload for path,payload in received if path.endswith("/persistent_notification/create")]
+			mobile=[payload for path,payload in received if path.endswith("/notify/mobile_app_test")]
+			self.assertEqual(len(bell),3)
+			self.assertEqual(len(mobile),1)
+			self.assertEqual(bell[0]["notification_id"],bell[1]["notification_id"])
+			self.assertIn("druk zakończony",bell[1]["title"])
+			self.assertIn("gotowy do odebrania",bell[2]["title"])
+			self.assertIn("gotowy do odebrania",mobile[0]["title"])

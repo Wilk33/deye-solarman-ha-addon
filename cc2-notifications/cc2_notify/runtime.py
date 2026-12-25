@@ -8,8 +8,8 @@ from typing import Any
 
 import aiohttp
 
-from .model import ACTIVE,CANCELED,Config,Reading,timestamp,value
-from .monitor import Monitor
+from .model import ACTIVE,CANCELED,PROGRESS_FIELDS,Config,Reading,timestamp,value
+from .monitor import HA_NOTIFICATION,Monitor
 
 
 LOG=logging.getLogger(__name__)
@@ -30,6 +30,7 @@ class HomeAssistant:
 		self.monitor=monitor
 		self.token=token
 		self.watched=config.watched
+		self.progress_entities={config.entities.get(field) for field in PROGRESS_FIELDS}
 
 	@staticmethod
 	async def _read(socket: aiohttp.ClientWebSocketResponse) -> dict[str,Any]:
@@ -59,7 +60,7 @@ class HomeAssistant:
 		if current is None and event_time < previous_time:
 			return
 		if entity == self.config.entities["print_status"] and value(previous) != value(current):
-			if value(previous).lower() in (ACTIVE | CANCELED | {"complete"}):
+			if value(previous).lower() in (ACTIVE | CANCELED | {"complete","error"}):
 				# Preserve a short print-status transition before applying the next one.
 				self.monitor.update(Reading(states,self.config),now,job_only=True)
 		if current is None:
@@ -67,6 +68,10 @@ class HomeAssistant:
 		else:
 			states[entity]=current
 		self.monitor.cooling_safe=False
+		if entity in self.progress_entities:
+			reading=Reading(states,self.config)
+			if reading.status == "printing" and reading.final_layers_at(0):
+				self.monitor.update(reading,now,job_only=True)
 
 	async def _bootstrap(self,socket: aiohttp.ClientWebSocketResponse) -> dict[str,dict[str,Any]]:
 		async with asyncio.timeout(TIMEOUT):
@@ -155,13 +160,17 @@ class HomeAssistant:
 				await asyncio.sleep(0.5)
 				continue
 			row=rows[0]
-			action=row["target"].removeprefix("notify.")
 			if row["kind"] == "cooling" and not self.monitor.cooling_safe:
 				continue
+			domain,action=row["target"].split(".",1)
+			payload={"title":row["title"],"message":row["message"]}
+			if row["target"] == HA_NOTIFICATION:
+				payload["notification_id"]=row["tag"]
+			else:
+				payload["data"]={"tag":row["tag"]}
 			try:
-				async with session.post(f"{CORE_REST}/services/notify/{action}",headers=headers,json={
-					"title":row["title"],"message":row["message"],"data":{"tag":row["tag"]},
-				},allow_redirects=False) as response:
+				async with session.post(f"{CORE_REST}/services/{domain}/{action}",headers=headers,
+				                        json=payload,allow_redirects=False) as response:
 					if not 200 <= response.status < 300:
 						raise ProtocolError(f"HTTP {response.status}")
 					await response.read()
