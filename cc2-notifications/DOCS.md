@@ -1,4 +1,4 @@
-# CC2 Notifications 0.2.0
+# CC2 Notifications 0.3.0
 
 Aplikacja korzysta z lokalnej integracji Elegoo Printer w Home Assistant. Logika powiadomień działa w aplikacji HAOS, bez przepływu Node-RED. Jedna instancja monitoruje jedną drukarkę i może powiadamiać kilka telefonów.
 
@@ -37,6 +37,8 @@ Wpisy trafiają do dzwonka przez `persistent_notification.create`. Home Assistan
 | `percent_complete`, `current_layer`, `total_layers` | Encje postępu i warstw. Puste pola używają standardowych sufiksów Elegoo Printer przy prefiksie z Task ID, nazwy pliku lub temperatury stołu. Ustaw ręcznie, jeśli encje zostały przemianowane. |
 | `telemetry_entities` | Opcjonalna lista dodatkowych encji zmieniających się podczas druku, np. Percent Complete, Current Layer i aktualna temperatura dyszy |
 | `cooling_threshold_c` | Domyślnie 30°C. Dopasuj próg do używanego materiału i powierzchni. |
+| `post_print_cooling` | Włącza sterowanie wentylatorami po wydruku. Domyślnie wyłączone. |
+| `cooling_fans` | Encje wentylatorów. Domyślnie wentylator pomocniczy i wentylator komory CC2. |
 | `stale_after_seconds` | Domyślnie 120 s bez zmiany ważnej wartości podczas druku lub oczekiwania na odbiór |
 | `offline_alert_after_seconds` | Domyślnie 300 s od stwierdzenia przerwy w telemetrii. `0` wyłącza wpisy w dzwonku o przerwie i powrocie. |
 
@@ -53,6 +55,12 @@ Identyfikatory zależą od instalacji. W **Narzędzia deweloperskie > Szablon** 
 Aplikacja przyjmuje `complete` dla śledzonego zadania. Obsługuje też bezpośrednie przejście do `idle`. W tym przypadku zapamiętuje podczas `printing` zgodne dane o końcowych warstwach i postępie: ostatnią warstwę przy co najmniej 99% albo przedostatnią warstwę przy 100%. Po przejściu do `idle` czeka 4 s na dodatkowe stany i wymaga wyłączonej grzałki stołu. Anulowanie, aktywna awaria, utrata wiarygodnej telemetrii lub wskazanie innego zadania przerywają tę ścieżkę.
 
 Czas końca wyświetlany przez Elegoo Printer jest szacunkiem z pozostałego czasu drukowania. Jeśli dostępne dane kończą się na samym `idle`, wynik wydruku pozostaje niepotwierdzony.
+
+## Chłodzenie wentylatorami
+
+Po włączeniu `post_print_cooling` aplikacja ustawia wentylatory z listy `cooling_fans` na 100%. Robi to po rozpoznaniu zakończenia druku, gdy CC2 zgłasza `idle`, zadana temperatura stołu wynosi 0°C, a aktualna przekracza `cooling_threshold_c`. Przy temperaturze równej lub niższej od progu wysyła polecenie wyłączenia. Ten sam próg służy powiadomieniu o odbiorze.
+
+Domyślne encje to `fan.drukarka_3d_cc2_auxiliary_fan` i `fan.drukarka_3d_cc2_enclosure_fan`. Przy niedostępnych lub nieaktualnych danych aplikacja wstrzymuje wysyłanie poleceń. Zapamiętuje obsługiwane wentylatory, więc po powrocie telemetrii lub restarcie może dokończyć chłodzenie i je wyłączyć. Po wykryciu kolejnego zadania sterowanie wraca do drukarki.
 
 ## Zachowanie przy przerwie w komunikacji
 
@@ -74,6 +82,7 @@ Na małym wydruku sprawdź wpis o zakończeniu w dzwonku i powiadomienie na tele
 - [Elegoo Printer v2.17.0 - dostępność encji i ponowne połączenie](https://github.com/danielcherubini/elegoo-homeassistant/blob/v2.17.0/custom_components/elegoo_printer/coordinator.py)
 - [Elegoo Printer v2.17.0 - szacowanie czasu zakończenia](https://github.com/danielcherubini/elegoo-homeassistant/blob/v2.17.0/custom_components/elegoo_printer/sdcp/models/printer.py#L588)
 - [Home Assistant - powiadomienia trwałe w dzwonku](https://www.home-assistant.io/integrations/persistent_notification/)
+- [Home Assistant - akcje wentylatorów](https://www.home-assistant.io/integrations/fan/)
 - [Home Assistant - komunikacja aplikacji przez Supervisor](https://developers.home-assistant.io/docs/apps/communication/)
 - [Home Assistant - instalacja lokalnej aplikacji](https://contributors.home-assistant.io/apps/first-app/)
 - [Home Assistant - WebSocket API](https://developers.home-assistant.io/docs/api/websocket/)

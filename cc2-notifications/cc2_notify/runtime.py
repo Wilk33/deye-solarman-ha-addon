@@ -9,7 +9,7 @@ from typing import Any
 import aiohttp
 
 from .model import ACTIVE,CANCELED,PROGRESS_FIELDS,Config,Reading,timestamp,value
-from .monitor import HA_NOTIFICATION,Monitor
+from .monitor import HA_NOTIFICATION,FanCommand,Monitor
 
 
 LOG=logging.getLogger(__name__)
@@ -18,6 +18,7 @@ CORE_REST="http://supervisor/core/api"
 SCAN_INTERVAL=0.75
 PING_INTERVAL=15
 TIMEOUT=8
+FAN_RETRY_SECONDS=10
 
 
 class ProtocolError(Exception):
@@ -29,7 +30,8 @@ class HomeAssistant:
 		self.config=config
 		self.monitor=monitor
 		self.token=token
-		self.watched=config.watched
+		self.watched=config.watched | monitor.fan_entities
+		self.headers={"Authorization":f"Bearer {token}"}
 		self.progress_entities={config.entities.get(field) for field in PROGRESS_FIELDS}
 
 	@staticmethod
@@ -67,7 +69,7 @@ class HomeAssistant:
 			states.pop(entity,None)
 		else:
 			states[entity]=current
-		self.monitor.cooling_safe=False
+		self.monitor.invalidate_controls()
 		if entity in self.progress_entities:
 			reading=Reading(states,self.config)
 			if reading.status == "printing" and reading.final_layers_at(0):
@@ -152,8 +154,16 @@ class HomeAssistant:
 				await asyncio.sleep(delay)
 				delay=min(delay*2,30)
 
+	async def _call_service(
+		self,session: aiohttp.ClientSession,domain: str,action: str,payload: dict[str,Any],
+	) -> None:
+		async with session.post(f"{CORE_REST}/services/{domain}/{action}",headers=self.headers,
+		                        json=payload,allow_redirects=False) as response:
+			if not 200 <= response.status < 300:
+				raise ProtocolError(f"HTTP {response.status}")
+			await response.read()
+
 	async def dispatch(self,session: aiohttp.ClientSession) -> None:
-		headers={"Authorization":f"Bearer {self.token}"}
 		while True:
 			rows=self.monitor.due(time.time())
 			if not rows:
@@ -169,17 +179,41 @@ class HomeAssistant:
 			else:
 				payload["data"]={"tag":row["tag"]}
 			try:
-				async with session.post(f"{CORE_REST}/services/{domain}/{action}",headers=headers,
-				                        json=payload,allow_redirects=False) as response:
-					if not 200 <= response.status < 300:
-						raise ProtocolError(f"HTTP {response.status}")
-					await response.read()
+				await self._call_service(session,domain,action,payload)
 			except (ProtocolError,aiohttp.ClientError,OSError,TimeoutError) as error:
 				self.monitor.delivery(row,time.time(),sent=False)
 				LOG.warning("Powiadomienie %s dla %s zostaje w kolejce: %s",row["kind"],row["target"],error)
 			else:
 				self.monitor.delivery(row,time.time(),sent=True)
 				LOG.info("Home Assistant przyjął powiadomienie %s dla %s",row["kind"],row["target"])
+
+	async def control_fans(self,session: aiohttp.ClientSession) -> None:
+		retry: dict[str,tuple[FanCommand,float]]={}
+		while True:
+			now=time.monotonic()
+			command=None
+			for candidate in self.monitor.fan_commands.values():
+				previous=retry.get(candidate.entity_id)
+				if not previous or previous[0] != candidate or now >= previous[1]:
+					command=candidate
+					break
+			if command is None:
+				await asyncio.sleep(0.5)
+				continue
+			payload: dict[str,Any]={"entity_id":command.entity_id}
+			action="turn_off"
+			if command.percentage:
+				action="set_percentage"
+				payload["percentage"]=command.percentage
+			try:
+				await self._call_service(session,"fan",action,payload)
+			except (ProtocolError,aiohttp.ClientError,OSError,TimeoutError) as error:
+				LOG.warning("Sterowanie %s (%s%%) będzie ponowione: %s",command.entity_id,command.percentage,error)
+			else:
+				if command.percentage == 0:
+					self.monitor.fan_stop_sent(command)
+				LOG.info("HA przyjął zmianę prędkości %s na %s%%",command.entity_id,command.percentage)
+			retry[command.entity_id]=(command,time.monotonic()+FAN_RETRY_SECONDS)
 
 
 async def run(config: Config,monitor: Monitor,token: str) -> None:
@@ -188,3 +222,5 @@ async def run(config: Config,monitor: Monitor,token: str) -> None:
 		async with asyncio.TaskGroup() as tasks:
 			tasks.create_task(client.watch(session))
 			tasks.create_task(client.dispatch(session))
+			if monitor.fan_entities:
+				tasks.create_task(client.control_fans(session))
