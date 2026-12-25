@@ -1,5 +1,5 @@
 # CC2 Notifications
 
-Aplikacja Home Assistant OS dla Elegoo Centauri Carbon 2. Wysyła powiadomienia Companion o zakończeniu druku, błędzie oraz ostygnięciu stołu. Korzysta z encji integracji Elegoo Printer.
+Aplikacja Home Assistant OS dla Elegoo Centauri Carbon 2. Korzysta z encji integracji Elegoo Printer. Zapisuje zdarzenia i alarmy w dzwonku Home Assistant. Na telefon wysyła powiadomienie o wydruku gotowym do odbioru oraz o awarii podczas drukowania.
 
 [Instalacja i konfiguracja](DOCS.md)

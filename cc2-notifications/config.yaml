@@ -1,5 +1,5 @@
 name: CC2 Notifications
-version: "0.1.0"
+version: "0.2.0"
 slug: cc2-notifications
 description: Powiadomienia Elegoo Centauri Carbon 2 o zakończeniu, błędzie i ostygnięciu
 url: "https://github.com/Wilk33/deye-solarman-ha-addon"
@@ -18,6 +18,9 @@ options:
   target_bed_temperature: ""
   print_error_reason: ""
   print_error: ""
+  percent_complete: ""
+  current_layer: ""
+  total_layers: ""
   telemetry_entities: []
   notification_targets: []
   cooling_threshold_c: 30
@@ -31,6 +34,9 @@ schema:
   target_bed_temperature: str?
   print_error_reason: str?
   print_error: str?
+  percent_complete: str?
+  current_layer: str?
+  total_layers: str?
   telemetry_entities:
     - str
   notification_targets:

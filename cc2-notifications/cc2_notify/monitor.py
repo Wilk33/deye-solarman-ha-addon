@@ -8,12 +8,14 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .model import ACTIVE,CANCELED,ERROR_TEXT,GENERIC,QUIET,Config,Reading
+from .model import ACTIVE,CANCELED,ERROR_TEXT,GENERIC,QUIET,WARNINGS,Config,Reading
 
 
 LOG=logging.getLogger(__name__)
 TITLE="Drukarka 3D CC2"
+HA_NOTIFICATION="persistent_notification.create"
 ERROR_SETTLE_SECONDS=3
+IDLE_SETTLE_SECONDS=4
 
 
 def same_job(job: dict[str,Any],reading: Reading) -> bool:
@@ -27,6 +29,14 @@ def same_job(job: dict[str,Any],reading: Reading) -> bool:
 		if not any(item.startswith("cc2_") for item in (task_id,job["task_id"])):
 			return False
 	return bool(file_name and file_name == job["file_name"])
+
+
+def matching_terminal(job: dict[str,Any],reading: Reading) -> bool:
+	task_id=reading.text("task_id")
+	file_name=reading.text("file_name")
+	if task_id and job["task_id"] and task_id != job["task_id"]:
+		return same_job(job,reading)
+	return not (file_name and job["file_name"] and file_name != job["file_name"])
 
 
 class Monitor:
@@ -50,12 +60,24 @@ class Monitor:
 		row=self.db.execute("SELECT payload FROM printer_state WHERE printer=?",(self.printer,)).fetchone()
 		self.state=json.loads(row["payload"]) if row else {}
 		self.cooling_safe=False
-		self.error_candidate: tuple[str,float] | None=None
+		self.error_candidate: tuple[str,float,bool] | None=None
 		with self.db:
-			placeholders=",".join("?" for _ in config.targets)
+			if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+				self.db.execute("""
+					INSERT OR IGNORE INTO outbox (printer,target,kind,tag,title,message,due)
+					SELECT printer,?,kind,tag,title,message,MIN(due)
+					FROM outbox GROUP BY printer,kind,tag,title,message
+				""",(HA_NOTIFICATION,))
+				self.db.execute(
+					"DELETE FROM outbox WHERE target != ? AND kind != 'cooling'",
+					(HA_NOTIFICATION,),
+				)
+				self.db.execute("PRAGMA user_version=1")
+			targets=(HA_NOTIFICATION,*config.targets)
+			placeholders=",".join("?" for _ in targets)
 			self.db.execute(
 				f"DELETE FROM outbox WHERE printer=? AND target NOT IN ({placeholders})",
-				(self.printer,*config.targets),
+				(self.printer,*targets),
 			)
 
 	def close(self) -> None:
@@ -69,12 +91,13 @@ class Monitor:
 				(self.printer,payload),
 			)
 
-	def _enqueue(self,kind: str,key: str,title: str,message: str,now: float) -> None:
+	def _enqueue(self,kind: str,key: str,title: str,message: str,now: float,*,mobile: bool=False) -> None:
+		targets=(HA_NOTIFICATION,*self.config.targets) if mobile else (HA_NOTIFICATION,)
+		tag=f"cc2-{kind}-{key}"
 		self.db.executemany("""
 			INSERT OR IGNORE INTO outbox (printer,target,kind,tag,title,message,due)
 			VALUES (?,?,?,?,?,?,?)
-		""",((self.printer,target,kind,f"cc2-{kind}-{key}",f"{TITLE} - {title}",message,now)
-		     for target in self.config.targets))
+		""",((self.printer,target,kind,tag,f"{TITLE} - {title}",message,now) for target in targets))
 		LOG.info("Dodano powiadomienie do kolejki: %s",kind)
 
 	def _cancel_cooling(self) -> None:
@@ -100,13 +123,65 @@ class Monitor:
 		gap=self.state["gap"]
 		if monitoring:
 			self.state["bed_after"]=max(self.state.get("bed_after",0),gap["since"])
+			if job:=self.state.get("job"):
+				job.pop("end_evidence",None)
+				job["evidence_after"]=max(job.get("evidence_after",0),gap["since"])
 		seconds=self.config.offline_after
 		if monitoring and seconds and not gap.get("alerted") and now-gap["since"] >= seconds:
-			self._enqueue("offline",gap["key"],"utrata telemetrii",
+			self._enqueue("offline",gap["key"],"ALARM - utrata telemetrii",
 				f"Od co najmniej {seconds} s nie można potwierdzić stanu drukarki. {gap['reason']}.",now)
 			gap["alerted"]=True
 		self.cooling_safe=False
 		self.error_candidate=None
+
+	def _finish(self,job: dict[str,Any],reading: Reading,now: float,*,inferred: bool=False) -> None:
+		self.state.pop("job",None)
+		self.state["cooling"]=job
+		job["file_name"]=reading.text("file_name") or job["file_name"]
+		name=job["file_name"] or "nieznany"
+		description="Koniec druku rozpoznano po ostatnich warstwach i przejściu do bezczynności."
+		if not inferred:
+			description="Druk zakończony pomyślnie."
+		self._enqueue("complete",job["key"],"druk zakończony",
+			f"Plik: {name}. {description} Oczekiwanie na ostygnięcie stołu.",now)
+		LOG.info("Rozpoznano koniec wydruku CC2: %s", "ostatnie warstwy i idle" if inferred else "complete")
+
+	def _track_job(self,reading: Reading) -> None:
+		job=self.state.get("job")
+		task_id=reading.text("task_id")
+		file_name=reading.text("file_name")
+		if job and not job.get("idle_since") and (not (task_id or file_name) or same_job(job,reading)):
+			job["task_id"]=task_id or job["task_id"]
+			job["file_name"]=file_name or job["file_name"]
+		elif task_id or file_name:
+			job={"key":uuid4().hex,"task_id":task_id,"file_name":file_name}
+			self.state["job"]=job
+		else:
+			self.state.pop("job",None)
+			return
+		if reading.status in {"paused","pausing"} or (reading.error and reading.error.lower() not in WARNINGS):
+			job.pop("end_evidence",None)
+			job["evidence_after"]=max(job.get("evidence_after",0),reading.changed_at("print_status"))
+		elif reading.status == "printing":
+			start=job.setdefault("printing_since",reading.changed_at("print_status"))
+			if end:=reading.final_layers_at(max(start,job.get("evidence_after",0))):
+				job["end_evidence"]=end
+
+	def _check_idle(self,job: dict[str,Any],reading: Reading,now: float) -> None:
+		idle=job.setdefault("idle_since",max(reading.changed_at("print_status"),now))
+		if now-idle < IDLE_SETTLE_SECONDS:
+			return
+		end=job.get("end_evidence",0)
+		active_error=reading.error and reading.error.lower() not in WARNINGS
+		if (not end or not 0 <= idle-end <= self.config.stale_after
+				or not matching_terminal(job,reading) or active_error):
+			self.state.pop("job")
+			LOG.info("Drukarka wróciła do idle bez potwierdzenia zakończenia śledzonego druku")
+		elif reading.heat[1] == 0:
+			self._finish(job,reading,now,inferred=True)
+		elif now-idle > self.config.stale_after:
+			self.state.pop("job")
+			LOG.info("Brak potwierdzenia wyłączenia grzałki stołu po przejściu do idle")
 
 	def _job(self,reading: Reading,now: float) -> None:
 		status=reading.status
@@ -115,15 +190,7 @@ class Monitor:
 			self.state["working"]=True
 			if self.state.get("cooling"):
 				self._cancel_cooling()
-			task_id=reading.text("task_id")
-			file_name=reading.text("file_name")
-			if job and (not (task_id or file_name) or same_job(job,reading)):
-				job["task_id"]=task_id or job["task_id"]
-				job["file_name"]=file_name or job["file_name"]
-			elif task_id or file_name:
-				self.state["job"]={
-					"key":uuid4().hex,"task_id":task_id,"file_name":file_name,
-				}
+			self._track_job(reading)
 			return
 		if status in (QUIET | CANCELED):
 			self.state.pop("working",None)
@@ -131,18 +198,17 @@ class Monitor:
 			self.state.pop("job",None)
 			if self.state.get("cooling"):
 				self._cancel_cooling()
-		elif status == "complete" and job and same_job(job,reading):
-			self.state.pop("job")
-			self.state["cooling"]=job
-			name=reading.text("file_name") or job["file_name"] or "nieznany"
-			job["file_name"]=reading.text("file_name") or job["file_name"]
-			self._enqueue("complete",job["key"],"druk zakończony",
-				f"Plik: {name}. Druk zakończony pomyślnie. Oczekiwanie na ostygnięcie stołu.",now)
-		elif status == "idle":
-			if self.state.pop("job",None):
-				LOG.info("Drukarka wróciła do idle bez potwierdzenia zakończenia śledzonego druku")
+		elif status == "error" and job:
+			job.pop("end_evidence",None)
+			job["evidence_after"]=reading.changed_at("print_status")
+		elif status == "complete" and job and matching_terminal(job,reading):
+			if (reading.text("task_id") or reading.text("file_name")
+					or reading.changed_at("print_status") > max(job.get("printing_since",0),job.get("evidence_after",0))):
+				self._finish(job,reading,now)
+		elif status == "idle" and job:
+			self._check_idle(job,reading,now)
 
-	def _errors(self,reading: Reading,now: float) -> None:
+	def _errors(self,reading: Reading,now: float,*,confirmed: bool=False) -> None:
 		code=reading.error
 		if code is None:
 			self.error_candidate=None
@@ -156,20 +222,25 @@ class Monitor:
 			self.error_candidate=None
 			return
 		if not self.error_candidate or self.error_candidate[0] != code:
-			self.error_candidate=(code,now)
+			mobile=bool(self.state.get("working") or self.state.get("job") or reading.status in {"error","failed"})
+			self.error_candidate=(code,now,mobile)
+		if not confirmed and now-self.error_candidate[1] < ERROR_SETTLE_SECONDS:
 			return
-		if now-self.error_candidate[1] < ERROR_SETTLE_SECONDS:
-			return
+		upgrading=bool(episode and episode["code"].lower() in GENERIC and code.lower() not in GENERIC)
+		mobile=(self.error_candidate[2] or bool(upgrading and episode.get("mobile"))) and code.lower() not in WARNINGS
 		self.error_candidate=None
 		if not code:
 			self.state.pop("error",None)
 			return
-		key=episode["key"] if episode and episode["code"].lower() in GENERIC else uuid4().hex
-		self.state["error"]={"key":key,"code":code}
+		key=episode["key"] if upgrading else uuid4().hex
+		self.state["error"]={"key":key,"code":code,"mobile":mobile}
 		description=ERROR_TEXT.get(code.lower(),"Błąd drukarki")
 		# Keep the Companion tag when a generic error gains a detailed reason.
 		self.db.execute("DELETE FROM outbox WHERE printer=? AND tag=?",(self.printer,f"cc2-error-{key}"))
-		self._enqueue("error",key,"błąd",f"{description} ({code}). Sprawdź drukarkę.",now)
+		title="ALARM - awaria druku" if mobile else "ALARM - błąd drukarki"
+		if code.lower() in WARNINGS:
+			title="ostrzeżenie"
+		self._enqueue("error",key,title,f"{description} ({code}). Sprawdź drukarkę.",now,mobile=mobile)
 
 	def update(self,reading: Reading | None,now: float,*,job_only: bool=False) -> None:
 		before=json.dumps(self.state,ensure_ascii=False)
@@ -209,6 +280,8 @@ class Monitor:
 				self._enqueue("recovery",gap["key"],"telemetria wróciła",
 					"Home Assistant znów odbiera dane drukarki.",now)
 		self._job(reading,now)
+		if reading.status == "failed" or job_only and reading.status == "error":
+			self._errors(reading,now,confirmed=True)
 		if job_only:
 			return
 		self._errors(reading,now)
@@ -236,7 +309,7 @@ class Monitor:
 		if self.cooling_safe and not cooling.get("queued"):
 			cooling["queued"]=True
 			self._enqueue("cooling",cooling["key"],"wydruk gotowy do odebrania",
-				f"Plik: {cooling['file_name'] or 'nieznany'}. Stół ostygł do {bed:g}°C.",now)
+				f"Plik: {cooling['file_name'] or 'nieznany'}. Stół ostygł do {bed:g}°C.",now,mobile=True)
 
 	def due(self,now: float) -> list[sqlite3.Row]:
 		with closing(self.db.execute("""

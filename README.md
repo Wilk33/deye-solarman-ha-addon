@@ -10,7 +10,7 @@ Repozytorium udostępnia cztery niezależne dodatki Home Assistant OS:
 - `SolarMan Diagnostics` 2.0.8 - diagnostyka i sterowanie falownikiem Deye;
 - `Alarm` 1.0.2 - monitorowanie encji oraz wyjście audio albo GPIO Raspberry Pi 5;
 - `Continuous Noise` 1.0.0 - ciągłe odtwarzanie wybranego szumu z przełącznikami MQTT.
-- `CC2 Notifications` 0.1.0 - powiadomienia z drukarki Elegoo Centauri Carbon 2.
+- `CC2 Notifications` 0.2.0 - powiadomienia z drukarki Elegoo Centauri Carbon 2.
 
 Dokumentacja nowych dodatków:
 
