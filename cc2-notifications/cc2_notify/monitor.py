@@ -4,6 +4,7 @@ import json
 import logging
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -16,6 +17,14 @@ TITLE="Drukarka 3D CC2"
 HA_NOTIFICATION="persistent_notification.create"
 ERROR_SETTLE_SECONDS=3
 IDLE_SETTLE_SECONDS=4
+COOLING_SPEED=100
+
+
+@dataclass(frozen=True)
+class FanCommand:
+	job_key: str
+	entity_id: str
+	percentage: int
 
 
 def same_job(job: dict[str,Any],reading: Reading) -> bool:
@@ -60,6 +69,8 @@ class Monitor:
 		row=self.db.execute("SELECT payload FROM printer_state WHERE printer=?",(self.printer,)).fetchone()
 		self.state=json.loads(row["payload"]) if row else {}
 		self.cooling_safe=False
+		self.fan_commands: dict[str,FanCommand]={}
+		self.fan_off_accepted: set[FanCommand]=set()
 		self.error_candidate: tuple[str,float,bool] | None=None
 		with self.db:
 			if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
@@ -83,6 +94,15 @@ class Monitor:
 	def close(self) -> None:
 		self.db.close()
 
+	@property
+	def fan_entities(self) -> set[str]:
+		fans=set(self.config.cooling_fans) if self.config.post_print_cooling else set()
+		return fans.union((self.state.get("cooling") or {}).get("active_fans",()))
+
+	def invalidate_controls(self) -> None:
+		self.cooling_safe=False
+		self.fan_commands.clear()
+
 	def _save(self,before: str) -> None:
 		payload=json.dumps(self.state,ensure_ascii=False)
 		if payload != before:
@@ -101,16 +121,19 @@ class Monitor:
 		LOG.info("Dodano powiadomienie do kolejki: %s",kind)
 
 	def _cancel_cooling(self) -> None:
-		self.state.pop("cooling",None)
+		cooling=self.state.pop("cooling",None)
 		self.state.pop("temperature_invalid",None)
 		self.db.execute("DELETE FROM outbox WHERE printer=? AND kind='cooling'",(self.printer,))
-		self.cooling_safe=False
+		self.invalidate_controls()
+		self.fan_off_accepted.clear()
+		if cooling and cooling.get("active_fans"):
+			LOG.info("Zakończono sterowanie wentylatorami CC2 po zmianie zadania lub statusu")
 
 	def _has_pending_cooling(self) -> bool:
 		cooling=self.state.get("cooling")
 		if not cooling:
 			return False
-		if not cooling.get("queued"):
+		if not cooling.get("queued") or cooling.get("active_fans"):
 			return True
 		return self.db.execute(
 			"SELECT 1 FROM outbox WHERE printer=? AND kind='cooling' LIMIT 1",(self.printer,),
@@ -245,6 +268,7 @@ class Monitor:
 	def update(self,reading: Reading | None,now: float,*,job_only: bool=False) -> None:
 		before=json.dumps(self.state,ensure_ascii=False)
 		candidate=self.error_candidate
+		fan_off_accepted=self.fan_off_accepted.copy()
 		try:
 			with self.db:
 				self._update(reading,now,job_only)
@@ -252,11 +276,12 @@ class Monitor:
 		except sqlite3.Error:
 			self.state=json.loads(before)
 			self.error_candidate=candidate
-			self.cooling_safe=False
+			self.fan_off_accepted=fan_off_accepted
+			self.invalidate_controls()
 			raise
 
 	def _update(self,reading: Reading | None,now: float,job_only: bool) -> None:
-		self.cooling_safe=False
+		self.invalidate_controls()
 		monitoring=bool(self.state.get("working") or self.state.get("job") or self._has_pending_cooling())
 		if reading is None:
 			self._gap(now,"Brak połączenia z Home Assistant",monitoring)
@@ -310,6 +335,42 @@ class Monitor:
 			cooling["queued"]=True
 			self._enqueue("cooling",cooling["key"],"wydruk gotowy do odebrania",
 				f"Plik: {cooling['file_name'] or 'nieznany'}. Stół ostygł do {bed:g}°C.",now,mobile=True)
+		if (reading.status == "idle" and target == 0
+				and reading.bed_changed >= self.state.get("bed_after",0)
+				and now-reading.bed_changed <= self.config.stale_after):
+			self._plan_fans(reading,cooling,bed)
+
+	def _plan_fans(self,reading: Reading,cooling: dict[str,Any],bed: float) -> None:
+		requested_fans=()
+		if self.config.post_print_cooling and not cooling.get("queued") and bed > self.config.threshold:
+			requested_fans=self.config.cooling_fans
+		active_fans=set(cooling.get("active_fans",()))
+		for entity_id in requested_fans:
+			speed=reading.fan_speed(entity_id)
+			if speed is None:
+				continue
+			active_fans.add(entity_id)
+			if speed != COOLING_SPEED:
+				self.fan_commands[entity_id]=FanCommand(cooling["key"],entity_id,COOLING_SPEED)
+		for entity_id in sorted(active_fans):
+			if entity_id in requested_fans:
+				continue
+			speed=reading.fan_speed(entity_id)
+			command=FanCommand(cooling["key"],entity_id,0)
+			if speed == 0 and command in self.fan_off_accepted:
+				active_fans.remove(entity_id)
+				self.fan_off_accepted.discard(command)
+			elif speed is not None:
+				self.fan_commands[entity_id]=command
+		if active_fans:
+			cooling["active_fans"]=sorted(active_fans)
+		else:
+			cooling.pop("active_fans",None)
+
+	def fan_stop_sent(self,command: FanCommand) -> None:
+		cooling=self.state.get("cooling")
+		if cooling and cooling["key"] == command.job_key and command.entity_id in cooling.get("active_fans",()):
+			self.fan_off_accepted.add(command)
 
 	def due(self,now: float) -> list[sqlite3.Row]:
 		with closing(self.db.execute("""

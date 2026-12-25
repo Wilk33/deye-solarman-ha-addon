@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from aiohttp import web
+from aiohttp import ClientSession,web
 from aiohttp.test_utils import TestServer
 
 
@@ -27,6 +27,10 @@ FIELDS={field:f"sensor.cc2_{field}" for field in (
 	"percent_complete","current_layer","total_layers",
 )}
 CONFIG=Config.from_options({**FIELDS,"notification_targets":["notify.mobile_app_test"]})
+FANS=("fan.drukarka_3d_cc2_auxiliary_fan","fan.drukarka_3d_cc2_enclosure_fan")
+FAN_CONFIG=Config.from_options({
+	**FIELDS,"post_print_cooling":True,"cooling_fans":list(FANS),"notification_targets":["notify.mobile_app_test"],
+})
 NOW=1_800_000_000
 
 
@@ -38,6 +42,18 @@ def reading(at,status="printing",bed="60",target="60",task="job-1",reason="ok",e
 		entity:{"entity_id":entity,"state":state,"last_changed":timestamp,"last_updated":timestamp}
 		for entity,state in zip(FIELDS.values(),values,strict=True)
 	},CONFIG)
+
+
+def fan_reading(at,*,speeds=(0,0),config=FAN_CONFIG,**kwargs):
+	snapshot=reading(at,**kwargs)
+	stamp=datetime.fromtimestamp(at,timezone.utc).isoformat()
+	for entity_id,speed in zip(FANS,speeds,strict=True):
+		state="unavailable" if speed is None else "on" if speed else "off"
+		snapshot.states[entity_id]={
+			"entity_id":entity_id,"state":state,"attributes":{"percentage":speed},
+			"last_changed":stamp,"last_updated":stamp,
+		}
+	return Reading(snapshot.states,config)
 
 
 class Cc2MonitorTests(unittest.TestCase):
@@ -286,7 +302,127 @@ class Cc2MonitorTests(unittest.TestCase):
 		self.assertEqual(self.kinds(),["complete","cooling"])
 
 
+class Cc2FanTests(unittest.TestCase):
+	def setUp(self):
+		self.temp=TemporaryDirectory()
+		self.addCleanup(self.temp.cleanup)
+		self.path=Path(self.temp.name)/"test.sqlite3"
+		self.open_monitor()
+
+	def open_monitor(self,config=FAN_CONFIG):
+		self.monitor=Monitor(self.path,config)
+		self.addCleanup(self.monitor.close)
+
+	def commands(self):
+		return {entity:command.percentage for entity,command in self.monitor.fan_commands.items()}
+
+	def test_printing_to_idle_starts_both_fans_until_existing_pickup_threshold(self):
+		self.monitor.update(fan_reading(NOW,progress="100",layer="30"),NOW)
+		self.assertEqual(self.commands(),{})
+		self.monitor.update(fan_reading(NOW+1,status="idle",bed="50",target="0"),NOW+1)
+		self.assertEqual(self.commands(),{})
+		self.monitor.update(fan_reading(NOW+5,status="idle",bed="50",target="0"),NOW+5)
+		self.assertEqual(self.commands(),dict.fromkeys(FANS,100))
+		self.monitor.update(fan_reading(NOW+6,status="idle",bed="31",target="0",speeds=(100,100)),NOW+6)
+		self.assertEqual(self.commands(),{})
+		self.monitor.update(fan_reading(NOW+7,status="idle",bed="30",target="0",speeds=(100,100),reason="camera_error"),NOW+7)
+		self.assertEqual(self.commands(),dict.fromkeys(FANS,0))
+		for command in list(self.monitor.fan_commands.values()):
+			self.monitor.fan_stop_sent(command)
+		self.monitor.update(fan_reading(NOW+7.5,status="idle",bed="30",target="0",speeds=(100,100)),NOW+7.5)
+		self.assertEqual(self.commands(),dict.fromkeys(FANS,0))
+		self.monitor.update(fan_reading(NOW+8,status="idle",bed="31",target="0"),NOW+8)
+		self.assertEqual(self.commands(),{})
+
+	def test_owned_fans_survive_restart_and_wait_for_fresh_bed_after_gap(self):
+		for offset,status in enumerate(("printing","complete","idle")):
+			self.monitor.update(fan_reading(NOW+offset,status=status,bed="45",target="0",speeds=(100,0)),NOW+offset)
+		self.assertEqual(self.commands(),{FANS[1]:100})
+		self.monitor.update(None,NOW+10)
+		self.assertEqual(self.commands(),{})
+		self.monitor.close()
+		self.open_monitor()
+		cached=fan_reading(NOW+190,status="idle",bed="29",target="0",speeds=(100,100))
+		cached.states[FIELDS["bed_temperature"]]=fan_reading(NOW+9,bed="29").state("bed_temperature")
+		self.monitor.update(cached,NOW+190)
+		self.assertEqual(self.commands(),{})
+		self.monitor.update(fan_reading(NOW+191,status="idle",bed="28",target="0",speeds=(100,100)),NOW+191)
+		self.assertEqual(self.commands(),dict.fromkeys(FANS,0))
+
+	def test_new_job_discards_pending_fan_commands(self):
+		for offset,status in enumerate(("printing","complete","idle")):
+			self.monitor.update(fan_reading(NOW+offset,status=status,bed="45",target="0"),NOW+offset)
+		self.assertEqual(self.commands(),dict.fromkeys(FANS,100))
+		self.monitor.update(fan_reading(NOW+3,status="preheating",task="job-2"),NOW+3)
+		self.assertEqual(self.commands(),{})
+		self.assertNotIn("cooling",self.monitor.state)
+
+	def test_no_fan_commands_for_unknown_job_active_heater_or_invalid_temperature(self):
+		self.monitor.update(fan_reading(NOW,status="idle",bed="45",target="0"),NOW)
+		self.assertEqual(self.commands(),{})
+		self.monitor.update(fan_reading(NOW+1),NOW+1)
+		self.monitor.update(fan_reading(NOW+2,status="complete",bed="45",target="60"),NOW+2)
+		self.monitor.update(fan_reading(NOW+3,status="idle",bed="45",target="60"),NOW+3)
+		self.assertEqual(self.commands(),{})
+		self.monitor.update(fan_reading(NOW+4,status="idle",bed="unknown",target="0"),NOW+4)
+		self.assertEqual(self.commands(),{})
+		self.monitor.update(fan_reading(NOW+5,status="idle",bed="45",target="0",speeds=(None,0)),NOW+5)
+		self.assertEqual(self.commands(),{FANS[1]:100})
+
+	def test_cooling_is_opt_in_and_disabling_it_stops_previously_started_fans(self):
+		for offset,status in enumerate(("printing","complete","idle")):
+			self.monitor.update(fan_reading(NOW+offset,status=status,bed="45",target="0"),NOW+offset)
+		self.assertEqual(self.commands(),dict.fromkeys(FANS,100))
+		self.monitor.close()
+		self.open_monitor(CONFIG)
+		self.assertEqual(self.monitor.fan_entities,set(FANS))
+		self.monitor.update(fan_reading(NOW+3,status="idle",bed="45",target="0",config=CONFIG,speeds=(100,100)),NOW+3)
+		self.assertEqual(self.commands(),dict.fromkeys(FANS,0))
+		for command in list(self.monitor.fan_commands.values()):
+			self.monitor.fan_stop_sent(command)
+		self.monitor.update(fan_reading(NOW+4,status="idle",bed="44",target="0",config=CONFIG),NOW+4)
+		self.assertEqual(self.commands(),{})
+
+
 class Cc2TransportTests(unittest.IsolatedAsyncioTestCase):
+	async def test_fan_speed_and_stop_use_native_ha_actions_and_retry(self):
+		with TemporaryDirectory() as directory, closing(Monitor(Path(directory)/"test.sqlite3",FAN_CONFIG)) as monitor:
+			started=asyncio.Event()
+			stopped=asyncio.Event()
+			calls=[]
+
+			async def fan(request):
+				calls.append((request.match_info["action"],await request.json(),request.headers.get("Authorization")))
+				if len(calls) == 1:
+					return web.Response(status=503)
+				if len(calls) == 3:
+					started.set()
+				if len(calls) == 5:
+					stopped.set()
+				return web.json_response([])
+
+			app=web.Application()
+			app.router.add_post("/core/api/services/fan/{action}",fan)
+			async with TestServer(app) as server, ClientSession() as session:
+				host,port=server.host,server.port
+				client=runtime.HomeAssistant(FAN_CONFIG,monitor,"test-token")
+				now=time.time()
+				for offset,status in enumerate(("printing","complete","idle")):
+					monitor.update(fan_reading(now+offset,status=status,bed="45",target="0"),now+offset)
+				with patch.multiple(runtime,CORE_REST=f"http://{host}:{port}/core/api",FAN_RETRY_SECONDS=0.1):
+					task=asyncio.create_task(client.control_fans(session))
+					try:
+						await asyncio.wait_for(started.wait(),3)
+						monitor.update(fan_reading(now+3,status="idle",bed="30",target="0",speeds=(100,100)),now+3)
+						await asyncio.wait_for(stopped.wait(),3)
+					finally:
+						task.cancel()
+						await asyncio.gather(task,return_exceptions=True)
+			self.assertEqual(calls,[
+				("set_percentage",{"entity_id":entity,"percentage":100},"Bearer test-token")
+				for entity in (*FANS,FANS[0])
+			]+[("turn_off",{"entity_id":entity},"Bearer test-token") for entity in FANS])
+
 	async def test_websocket_loss_resync_and_retry_through_supervisor_endpoints(self):
 		with TemporaryDirectory() as directory, closing(Monitor(Path(directory)/"test.sqlite3",CONFIG)) as monitor:
 			first_ping=asyncio.Event()

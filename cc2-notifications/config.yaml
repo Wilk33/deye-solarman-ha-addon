@@ -1,5 +1,5 @@
 name: CC2 Notifications
-version: "0.2.0"
+version: "0.3.0"
 slug: cc2-notifications
 description: Powiadomienia Elegoo Centauri Carbon 2 o zakończeniu, błędzie i ostygnięciu
 url: "https://github.com/Wilk33/deye-solarman-ha-addon"
@@ -24,6 +24,10 @@ options:
   telemetry_entities: []
   notification_targets: []
   cooling_threshold_c: 30
+  post_print_cooling: false
+  cooling_fans:
+    - fan.drukarka_3d_cc2_auxiliary_fan
+    - fan.drukarka_3d_cc2_enclosure_fan
   stale_after_seconds: 120
   offline_alert_after_seconds: 300
 schema:
@@ -42,5 +46,8 @@ schema:
   notification_targets:
     - str
   cooling_threshold_c: float(0,100)
+  post_print_cooling: bool
+  cooling_fans:
+    - str
   stale_after_seconds: int(30,3600)
   offline_alert_after_seconds: int(0,86400)

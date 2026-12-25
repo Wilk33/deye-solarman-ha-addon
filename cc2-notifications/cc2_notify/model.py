@@ -52,6 +52,8 @@ class Config:
 	threshold: float=30
 	stale_after: int=120
 	offline_after: int=300
+	post_print_cooling: bool=False
+	cooling_fans: tuple[str,...]=()
 
 	@classmethod
 	def from_options(cls,options: dict[str,Any]) -> Config:
@@ -70,6 +72,8 @@ class Config:
 				break
 		telemetry=tuple(dict.fromkeys(str(item).strip() for item in options.get("telemetry_entities",[])))
 		targets=tuple(dict.fromkeys(str(item).strip() for item in options.get("notification_targets",[])))
+		fans=tuple(dict.fromkeys(str(item).strip() for item in options.get("cooling_fans",[])))
+		post_print_cooling=bool(options.get("post_print_cooling",False))
 		if any(not ENTITY_ID.fullmatch(entity) for entity in (*filter(None,entities.values()),*telemetry)):
 			raise ValueError("Opcje encji muszą zawierać identyfikatory w formacie domena.nazwa")
 		mapped=[entity for entity in entities.values() if entity]
@@ -77,11 +81,16 @@ class Config:
 			raise ValueError("Każde pole encji CC2 musi wskazywać inną encję")
 		if any(not NOTIFY_ACTION.fullmatch(target) for target in targets):
 			raise ValueError("W notification_targets użyj akcji notify.mobile_app_...")
+		if any(not fan.startswith("fan.") or not ENTITY_ID.fullmatch(fan) for fan in fans):
+			raise ValueError("W cooling_fans użyj identyfikatorów encji fan.*")
+		if post_print_cooling and not fans:
+			raise ValueError("Chłodzenie po wydruku wymaga co najmniej jednej encji w cooling_fans")
 		if not (entities["print_error"] or entities["print_error_reason"]):
 			LOG.warning("Brak encji błędów. Aplikacja będzie widziała tylko Print Status = error.")
 		return cls(
 			entities,telemetry,targets,float(options.get("cooling_threshold_c",30)),
 			int(options.get("stale_after_seconds",120)),int(options.get("offline_alert_after_seconds",300)),
+			post_print_cooling,fans,
 		)
 
 	@property
@@ -145,6 +154,16 @@ class Reading:
 		if observed < after:
 			return 0
 		return max(self.changed_at("percent_complete"),self.changed_at("current_layer"))
+
+	def fan_speed(self,entity_id: str) -> int | None:
+		state=self.states.get(entity_id)
+		if value(state) == "off":
+			return 0
+		if value(state) == "on":
+			percentage=state.get("attributes",{}).get("percentage")
+			if type(percentage) is int and 0 < percentage <= 100:
+				return percentage
+		return None
 
 	@property
 	def status(self) -> str:
