@@ -5,16 +5,18 @@
 SolarMan Diagnostics łączy lokalną diagnostykę falownika Deye, porównanie dwóch transportów i bezpieczne encje MQTT w jednym dodatku Home Assistant OS.
 ## Dodatki w repozytorium
 
-Repozytorium udostępnia trzy niezależne dodatki Home Assistant OS:
+Repozytorium udostępnia cztery niezależne dodatki Home Assistant OS:
 
 - `SolarMan Diagnostics` 2.0.8 - diagnostyka i sterowanie falownikiem Deye;
 - `Alarm` 1.0.2 - monitorowanie encji oraz wyjście audio albo GPIO Raspberry Pi 5;
 - `Continuous Noise` 1.0.0 - ciągłe odtwarzanie wybranego szumu z przełącznikami MQTT.
+- `CC2 Notifications` 0.1.0 - powiadomienia z drukarki Elegoo Centauri Carbon 2.
 
 Dokumentacja nowych dodatków:
 
 - [Alarm](haos-alarm/DOCS.md)
 - [Continuous Noise](continuous-noise/DOCS.md)
+- [CC2 Notifications](cc2-notifications/DOCS.md)
 
 SolarMan Diagnostics combines local Deye inverter diagnostics, dual-transport comparison, and controlled MQTT entities in one Home Assistant OS add-on.
 
@@ -206,7 +208,8 @@ Epizod niedostępności transportu ma wpis początku i potwierdzonego udanym odc
 - `catalogs/models/deye_sg04_sg05_3ph_lv/` - mapy i indeks katalogu;
 - `deye-solarman-diagnostics/` - instalowalny katalog SolarMan Diagnostics;
 - `haos-alarm/` - instalowalny katalog Alarm;
-- `continuous-noise/` - instalowalny katalog Continuous Noise.
+- `continuous-noise/` - instalowalny katalog Continuous Noise;
+- `cc2-notifications/` - instalowalny katalog CC2 Notifications z kodem aplikacji.
 
 Kopie runtime w katalogach `rootfs/usr/src/app` są generowane. Po zmianie źródeł uruchom:
 
