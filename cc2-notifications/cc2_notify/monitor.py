@@ -68,12 +68,14 @@ class Monitor:
 		""")
 		row=self.db.execute("SELECT payload FROM printer_state WHERE printer=?",(self.printer,)).fetchone()
 		self.state=json.loads(row["payload"]) if row else {}
+		self.last_print_status=""
 		self.cooling_safe=False
 		self.fan_commands: dict[str,FanCommand]={}
 		self.fan_off_accepted: set[FanCommand]=set()
 		self.error_candidate: tuple[str,float,bool] | None=None
 		with self.db:
-			if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+			db_version=self.db.execute("PRAGMA user_version").fetchone()[0]
+			if db_version == 0:
 				self.db.execute("""
 					INSERT OR IGNORE INTO outbox (printer,target,kind,tag,title,message,due)
 					SELECT printer,?,kind,tag,title,message,MIN(due)
@@ -83,7 +85,10 @@ class Monitor:
 					"DELETE FROM outbox WHERE target != ? AND kind != 'cooling'",
 					(HA_NOTIFICATION,),
 				)
-				self.db.execute("PRAGMA user_version=1")
+			if db_version < 2:
+				# Older alerts cannot be attributed to an exact printing status.
+				self.db.execute("DELETE FROM outbox WHERE kind IN ('offline','recovery')")
+				self.db.execute("PRAGMA user_version=2")
 			targets=(HA_NOTIFICATION,*config.targets)
 			placeholders=",".join("?" for _ in targets)
 			self.db.execute(
@@ -102,6 +107,10 @@ class Monitor:
 	def invalidate_controls(self) -> None:
 		self.cooling_safe=False
 		self.fan_commands.clear()
+
+	def observe_print_status(self,status: str) -> None:
+		if status:
+			self.last_print_status=status
 
 	def _save(self,before: str) -> None:
 		payload=json.dumps(self.state,ensure_ascii=False)
@@ -141,8 +150,9 @@ class Monitor:
 
 	def _gap(self,now: float,reason: str,monitoring: bool) -> None:
 		if not self.state.get("gap"):
-			self.state["gap"]={"since":now,"key":uuid4().hex,"reason":reason}
-			LOG.warning("Wstrzymano ocenę stanu CC2: %s",reason)
+			during_printing=self.last_print_status == "printing"
+			self.state["gap"]={"since":now,"key":uuid4().hex,"reason":reason,"during_printing":during_printing}
+			LOG.log(logging.WARNING if during_printing else logging.INFO,"Wstrzymano ocenę stanu CC2: %s",reason)
 		gap=self.state["gap"]
 		if monitoring:
 			self.state["bed_after"]=max(self.state.get("bed_after",0),gap["since"])
@@ -150,9 +160,10 @@ class Monitor:
 				job.pop("end_evidence",None)
 				job["evidence_after"]=max(job.get("evidence_after",0),gap["since"])
 		seconds=self.config.offline_after
-		if monitoring and seconds and not gap.get("alerted") and now-gap["since"] >= seconds:
-			self._enqueue("offline",gap["key"],"ALARM - utrata telemetrii",
-				f"Od co najmniej {seconds} s nie można potwierdzić stanu drukarki. {gap['reason']}.",now)
+		if gap.get("during_printing") and seconds and not gap.get("alerted") and now-gap["since"] >= seconds:
+			self._enqueue("offline",gap["key"],"ALARM - utrata telemetrii w trakcie druku",
+				f"Ostatni status druku to printing. Od co najmniej {seconds} s nie można potwierdzić stanu drukarki. "
+				f"{gap['reason']}.",now)
 			gap["alerted"]=True
 		self.cooling_safe=False
 		self.error_candidate=None
@@ -287,6 +298,7 @@ class Monitor:
 			self._gap(now,"Brak połączenia z Home Assistant",monitoring)
 			return
 		bed,target=reading.heat
+		self.observe_print_status(reading.status)
 		monitoring=monitoring or reading.status in ACTIVE
 		if not reading.status:
 			self._gap(now,"Encja statusu druku jest niedostępna",monitoring)
@@ -301,7 +313,7 @@ class Monitor:
 				return
 			self.state.pop("gap")
 			LOG.info("Odebrano bieżącą telemetrię CC2")
-			if gap.get("alerted"):
+			if gap.get("during_printing") and gap.get("alerted"):
 				self._enqueue("recovery",gap["key"],"telemetria wróciła",
 					"Home Assistant znów odbiera dane drukarki.",now)
 		self._job(reading,now)

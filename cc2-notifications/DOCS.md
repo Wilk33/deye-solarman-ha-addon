@@ -1,4 +1,4 @@
-# CC2 Notifications 0.3.0
+# CC2 Notifications 0.3.1
 
 Aplikacja korzysta z lokalnej integracji Elegoo Printer w Home Assistant. Logika powiadomień działa w aplikacji HAOS, bez przepływu Node-RED. Jedna instancja monitoruje jedną drukarkę i może powiadamiać kilka telefonów.
 
@@ -10,7 +10,7 @@ Aplikacja korzysta z lokalnej integracji Elegoo Printer w Home Assistant. Logika
 | Wydruk gotowy do odbioru | Powiadomienie | Powiadomienie Companion |
 | Awaria podczas druku | Powiadomienie z tytułem **ALARM** | Powiadomienie Companion |
 | Ostrzeżenie drukarki, np. kończący się filament | Powiadomienie | |
-| Utrata telemetrii podczas monitorowania | Powiadomienie z tytułem **ALARM** po ustawionym czasie | |
+| Utrata telemetrii w stanie `printing` | Powiadomienie z tytułem **ALARM** po ustawionym czasie | |
 | Powrót telemetrii po alarmie | Powiadomienie | |
 
 Wpisy trafiają do dzwonka przez `persistent_notification.create`. Home Assistant udostępnia tytuł, treść i identyfikator wpisu. Słowo **ALARM** w tytule wyróżnia awarię lub dłuższą przerwę. Aplikacja przenosi oczekujące wpisy z 0.1.0 do właściwych kanałów przy pierwszym uruchomieniu po aktualizacji.
@@ -40,7 +40,7 @@ Wpisy trafiają do dzwonka przez `persistent_notification.create`. Home Assistan
 | `post_print_cooling` | Włącza sterowanie wentylatorami po wydruku. Domyślnie wyłączone. |
 | `cooling_fans` | Encje wentylatorów. Domyślnie wentylator pomocniczy i wentylator komory CC2. |
 | `stale_after_seconds` | Domyślnie 120 s bez zmiany ważnej wartości podczas druku lub oczekiwania na odbiór |
-| `offline_alert_after_seconds` | Domyślnie 300 s od stwierdzenia przerwy w telemetrii. `0` wyłącza wpisy w dzwonku o przerwie i powrocie. |
+| `offline_alert_after_seconds` | Domyślnie 300 s od stwierdzenia przerwy w telemetrii. Alarm wymaga utraty telemetrii w stanie Status Druku = `printing`. `0` wyłącza wpisy w dzwonku o przerwie i powrocie. |
 
 Identyfikatory zależą od instalacji. W **Narzędzia deweloperskie > Szablon** można odczytać identyfikatory i wartości encji po unikalnym fragmencie identyfikatora urządzenia.
 
@@ -70,7 +70,7 @@ Domyślne encje to `fan.drukarka_3d_cc2_auxiliary_fan` i `fan.drukarka_3d_cc2_en
 - **Błędy** - ogólny sygnał czeka krótko na szczegółową przyczynę. Zmiana przyczyny jest zgłaszana, a powrót tego samego błędu po jego ustąpieniu tworzy nowe powiadomienie. Nieznana wartość udostępniona jako kod trafia do treści. Jeżeli integracja zastąpi surowy kod wartością `unrecognized`, aplikacja dysponuje tylko tą wartością.
 - **Restart i wysyłka** - stan zadania oraz powiadomienia oczekujące na wysłanie są w bazie SQLite w `/data`. Czas oczekiwania na ponowienie rośnie do 5 min. Powtórzenie używa tego samego identyfikatora wpisu w HA albo tagu Companion. Odpowiedź HTTP potwierdza przyjęcie akcji przez HA, a w razie utraty odpowiedzi telefon może dostać ponowny sygnał. Tag pozwala Companion zastąpić poprzedni wpis.
 
-Zawieszenie wykrywane po braku zmian telemetrii jest oceną na podstawie encji. Bardzo stabilne temperatury lub długie wstrzymanie mogą wydłużyć oczekiwanie na świeży stan albo uruchomić alert. Integracja Elegoo obsługuje własne połączenie z CC2, a aplikacja może zweryfikować tylko dane, które integracja udostępnia Home Assistant. Powiadomienia o przerwie dotyczą drukowania i oczekiwania na odbiór. Wyłączenie bezczynnej drukarki może pojawić się w logu.
+Zawieszenie wykrywane po braku zmian telemetrii jest oceną na podstawie encji. Do alarmu liczy się ostatnia dostępna wartość skonfigurowanej encji **Status Druku** przed rozpoczęciem przerwy. Tylko `printing` może wywołać alarm o przerwie w dzwonku. Wyłączenie drukarki w trakcie chłodzenia, w bezczynności, podczas przygotowania lub pauzy pozostaje zdarzeniem w dzienniku. Bez świeżej telemetrii aplikacja wstrzymuje ocenę ostygnięcia i sterowanie wentylatorami. O powrocie informuje po przerwie, dla której wystawiła alarm.
 
 ## Próba odbiorcza na HAOS
 
