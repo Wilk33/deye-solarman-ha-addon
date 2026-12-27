@@ -100,6 +100,62 @@ class Cc2MonitorTests(unittest.TestCase):
 		for kind in self.kinds():
 			self.assertEqual(self.targets(kind),{HA_NOTIFICATION})
 
+	def test_power_off_at_idle_or_after_completed_print_is_silent(self):
+		self.monitor.update(reading(NOW,status="idle",target="0"),NOW)
+		self.monitor.update(reading(NOW+1,status="unavailable"),NOW+1)
+		self.monitor.update(None,NOW+360)
+		self.monitor.update(reading(NOW+361,status="idle",target="0"),NOW+361)
+		self.assertEqual(self.kinds(),[])
+		self.monitor.update(reading(NOW+400),NOW+400)
+		self.monitor.update(reading(NOW+420,status="complete",bed="45",target="0"),NOW+420)
+		self.monitor.update(reading(NOW+421,status="idle",bed="45",target="0"),NOW+421)
+		self.monitor.update(reading(NOW+430,status="unavailable"),NOW+430)
+		self.monitor.update(None,NOW+800)
+		self.monitor.update(reading(NOW+801,status="idle",bed="28",target="0"),NOW+801)
+		self.assertEqual(self.kinds(),["complete","cooling"])
+
+	def test_loss_during_preparation_or_pause_is_silent(self):
+		for offset,status in enumerate(("preheating","leveling","paused")):
+			with self.subTest(status=status):
+				start=NOW+offset*500
+				self.monitor.update(reading(start),start)
+				self.monitor.update(reading(start+1,status=status),start+1)
+				self.monitor.update(reading(start+2,status="unavailable"),start+2)
+				self.monitor.update(None,start+400)
+				self.monitor.update(reading(start+401,status=status),start+401)
+				self.assertEqual(self.kinds(),[])
+
+	def test_printing_loss_survives_restart_and_reports_recovery_once(self):
+		self.monitor.update(reading(NOW),NOW)
+		self.monitor.update(reading(NOW+1,status="unavailable"),NOW+1)
+		self.monitor.update(None,NOW+300)
+		self.assertEqual(self.kinds(),[])
+		self.monitor.close()
+		self.open_monitor()
+		self.monitor.update(None,NOW+301)
+		self.assertEqual(self.kinds(),["offline"])
+		self.monitor.update(None,NOW+360)
+		self.monitor.update(reading(NOW+361,status="leveling"),NOW+361)
+		self.monitor.update(reading(NOW+362,status="printing"),NOW+362)
+		self.assertEqual(self.kinds(),["offline","recovery"])
+		for kind in self.kinds():
+			self.assertEqual(self.targets(kind),{HA_NOTIFICATION})
+
+	def test_websocket_idle_then_unavailable_between_scans_is_silent(self):
+		initial=reading(NOW)
+		self.monitor.update(initial,NOW)
+		client=runtime.HomeAssistant(CONFIG,self.monitor,"test-token")
+		entity=FIELDS["print_status"]
+		for offset,status in ((1,"idle"),(2,"unavailable")):
+			client._apply(initial.states,{
+				"entity_id":entity,
+				"old_state":initial.states[entity],
+				"new_state":reading(NOW+offset,status=status).states[entity],
+			},NOW+offset)
+		self.monitor.update(initial,NOW+3)
+		self.monitor.update(None,NOW+350)
+		self.assertEqual(self.kinds(),[])
+
 	def test_stale_bed_value_is_blocked_after_a_gap(self):
 		self.monitor.update(reading(NOW),NOW)
 		self.monitor.update(reading(NOW+1,status="complete",bed="42",target="0"),NOW+1)
@@ -279,14 +335,26 @@ class Cc2MonitorTests(unittest.TestCase):
 			     for kind in ("complete","offline","recovery","error","cooling")])
 		self.monitor.close()
 		self.open_monitor()
-		for kind in ("complete","offline","recovery","error"):
+		for kind in ("complete","error"):
 			self.assertEqual(self.targets(kind),{HA_NOTIFICATION})
+		for kind in ("offline","recovery"):
+			self.assertEqual(self.targets(kind),set())
 		self.assertEqual(self.targets("cooling"),{HA_NOTIFICATION,"notify.mobile_app_test"})
 		ha_end=next(row for row in self.monitor.due(NOW) if row["kind"] == "complete")
 		self.monitor.delivery(ha_end,NOW,sent=True)
 		self.monitor.close()
 		self.open_monitor()
 		self.assertEqual(self.targets("complete"),set())
+
+	def test_outage_without_recorded_printing_in_previous_version_does_not_report_recovery(self):
+		self.monitor.state["gap"]={"since":NOW,"key":"old-gap","reason":"offline","alerted":True}
+		with self.monitor.db:
+			self.monitor._save("")
+			self.monitor.db.execute("PRAGMA user_version=1")
+		self.monitor.close()
+		self.open_monitor()
+		self.monitor.update(reading(NOW+400,status="idle",target="0"),NOW+400)
+		self.assertEqual(self.kinds(),[])
 
 	def test_write_failure_rolls_back_both_outbox_and_checkpoint(self):
 		self.monitor.update(reading(NOW),NOW)

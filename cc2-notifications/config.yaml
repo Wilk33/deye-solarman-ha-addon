@@ -1,5 +1,5 @@
 name: CC2 Notifications
-version: "0.3.0"
+version: "0.3.1"
 slug: cc2-notifications
 description: Powiadomienia Elegoo Centauri Carbon 2 o zakończeniu, błędzie i ostygnięciu
 url: "https://github.com/Wilk33/deye-solarman-ha-addon"

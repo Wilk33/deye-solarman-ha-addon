@@ -65,6 +65,7 @@ class HomeAssistant:
 			if value(previous).lower() in (ACTIVE | CANCELED | {"complete","error"}):
 				# Preserve a short print-status transition before applying the next one.
 				self.monitor.update(Reading(states,self.config),now,job_only=True)
+			self.monitor.observe_print_status(value(current).lower())
 		if current is None:
 			states.pop(entity,None)
 		else:
@@ -145,6 +146,7 @@ class HomeAssistant:
 					CORE_WS,timeout=aiohttp.ClientWSTimeout(ws_close=3),max_msg_size=16*1024*1024,
 				) as socket:
 					states=await self._bootstrap(socket)
+					self.monitor.observe_print_status(Reading(states,self.config).status)
 					LOG.info("Połączono z Home Assistant i pobrano stany CC2")
 					delay=2
 					await self._listen(socket,states)
