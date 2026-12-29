@@ -28,10 +28,17 @@ FIELDS={field:f"sensor.cc2_{field}" for field in (
 )}
 CONFIG=Config.from_options({**FIELDS,"notification_targets":["notify.mobile_app_test"]})
 FANS=("fan.drukarka_3d_cc2_auxiliary_fan","fan.drukarka_3d_cc2_enclosure_fan")
-FAN_CONFIG=Config.from_options({
-	**FIELDS,"post_print_cooling":True,"cooling_fans":list(FANS),"notification_targets":["notify.mobile_app_test"],
-})
 NOW=1_800_000_000
+
+
+def fan_config(**options):
+	return Config.from_options({
+		**FIELDS,"post_print_cooling":True,"cooling_fans":list(FANS),
+		"notification_targets":["notify.mobile_app_test"],**options,
+	})
+
+
+FAN_CONFIG=fan_config()
 
 
 def reading(at,status="printing",bed="60",target="60",task="job-1",reason="ok",error="none",
@@ -384,6 +391,48 @@ class Cc2FanTests(unittest.TestCase):
 	def commands(self):
 		return {entity:command.percentage for entity,command in self.monitor.fan_commands.items()}
 
+	def test_default_speed_and_override_are_applied_independently(self):
+		self.monitor.close()
+		config=fan_config(cooling_fan_speed_percent=60,cooling_fan_overrides=[{"entity_id":FANS[1],"percentage":40}])
+		self.open_monitor(config)
+		for offset,status in enumerate(("printing","complete","idle")):
+			self.monitor.update(
+				fan_reading(NOW+offset,status=status,bed="45",target="0",speeds=(100,100),config=config),NOW+offset,
+			)
+		self.assertEqual(self.commands(),{FANS[0]:60,FANS[1]:40})
+		self.monitor.update(
+			fan_reading(NOW+3,status="idle",bed="43",target="0",speeds=(60,40),config=config),NOW+3,
+		)
+		self.assertEqual(self.commands(),{})
+
+	def test_zero_override_skips_fan_and_turns_it_off_if_previously_controlled(self):
+		config=fan_config(cooling_fan_overrides=[{"entity_id":FANS[1],"percentage":0}])
+		for offset,status in enumerate(("printing","complete","idle")):
+			self.monitor.update(fan_reading(NOW+offset,status=status,bed="45",target="0"),NOW+offset)
+		self.monitor.close()
+		self.open_monitor(config)
+		self.monitor.update(
+			fan_reading(NOW+3,status="idle",bed="45",target="0",speeds=(100,100),config=config),NOW+3,
+		)
+		self.assertEqual(self.commands(),{FANS[1]:0})
+		self.monitor.fan_stop_sent(self.monitor.fan_commands[FANS[1]])
+		self.monitor.update(
+			fan_reading(NOW+4,status="idle",bed="44",target="0",speeds=(100,0),config=config),NOW+4,
+		)
+		self.assertEqual(self.commands(),{})
+		self.assertEqual(self.monitor.fan_entities,{FANS[0]})
+
+	def test_invalid_and_duplicate_speed_options_are_rejected(self):
+		for speed in (-1,101,43.5,True):
+			with self.subTest(speed=speed), self.assertRaises(ValueError):
+				fan_config(cooling_fan_speed_percent=speed)
+		with self.assertRaises(ValueError):
+			fan_config(cooling_fan_overrides=[{"entity_id":FANS[0],"percentage":101}])
+		with self.assertRaises(ValueError):
+			fan_config(cooling_fan_overrides=[
+				{"entity_id":FANS[0],"percentage":60},{"entity_id":FANS[0],"percentage":40},
+			])
+
 	def test_printing_to_idle_starts_both_fans_until_existing_pickup_threshold(self):
 		self.monitor.update(fan_reading(NOW,progress="100",layer="30"),NOW)
 		self.assertEqual(self.commands(),{})
@@ -454,7 +503,8 @@ class Cc2FanTests(unittest.TestCase):
 
 class Cc2TransportTests(unittest.IsolatedAsyncioTestCase):
 	async def test_fan_speed_and_stop_use_native_ha_actions_and_retry(self):
-		with TemporaryDirectory() as directory, closing(Monitor(Path(directory)/"test.sqlite3",FAN_CONFIG)) as monitor:
+		config=fan_config(cooling_fan_speed_percent=60,cooling_fan_overrides=[{"entity_id":FANS[1],"percentage":40}])
+		with TemporaryDirectory() as directory, closing(Monitor(Path(directory)/"test.sqlite3",config)) as monitor:
 			started=asyncio.Event()
 			stopped=asyncio.Event()
 			calls=[]
@@ -473,22 +523,24 @@ class Cc2TransportTests(unittest.IsolatedAsyncioTestCase):
 			app.router.add_post("/core/api/services/fan/{action}",fan)
 			async with TestServer(app) as server, ClientSession() as session:
 				host,port=server.host,server.port
-				client=runtime.HomeAssistant(FAN_CONFIG,monitor,"test-token")
+				client=runtime.HomeAssistant(config,monitor,"test-token")
 				now=time.time()
 				for offset,status in enumerate(("printing","complete","idle")):
-					monitor.update(fan_reading(now+offset,status=status,bed="45",target="0"),now+offset)
+					monitor.update(fan_reading(now+offset,status=status,bed="45",target="0",config=config),now+offset)
 				with patch.multiple(runtime,CORE_REST=f"http://{host}:{port}/core/api",FAN_RETRY_SECONDS=0.1):
 					task=asyncio.create_task(client.control_fans(session))
 					try:
 						await asyncio.wait_for(started.wait(),3)
-						monitor.update(fan_reading(now+3,status="idle",bed="30",target="0",speeds=(100,100)),now+3)
+						monitor.update(
+							fan_reading(now+3,status="idle",bed="30",target="0",speeds=(60,40),config=config),now+3,
+						)
 						await asyncio.wait_for(stopped.wait(),3)
 					finally:
 						task.cancel()
 						await asyncio.gather(task,return_exceptions=True)
 			self.assertEqual(calls,[
-				("set_percentage",{"entity_id":entity,"percentage":100},"Bearer test-token")
-				for entity in (*FANS,FANS[0])
+				("set_percentage",{"entity_id":entity,"percentage":speed},"Bearer test-token")
+				for entity,speed in ((FANS[0],60),(FANS[1],40),(FANS[0],60))
 			]+[("turn_off",{"entity_id":entity},"Bearer test-token") for entity in FANS])
 
 	async def test_websocket_loss_resync_and_retry_through_supervisor_endpoints(self):
