@@ -1,4 +1,4 @@
-# CC2 Notifications 0.3.1
+# CC2 Notifications 0.4.0
 
 Aplikacja korzysta z lokalnej integracji Elegoo Printer w Home Assistant. Logika powiadomień działa w aplikacji HAOS, bez przepływu Node-RED. Jedna instancja monitoruje jedną drukarkę i może powiadamiać kilka telefonów.
 
@@ -39,6 +39,8 @@ Wpisy trafiają do dzwonka przez `persistent_notification.create`. Home Assistan
 | `cooling_threshold_c` | Domyślnie 30°C. Dopasuj próg do używanego materiału i powierzchni. |
 | `post_print_cooling` | Włącza sterowanie wentylatorami po wydruku. Domyślnie wyłączone. |
 | `cooling_fans` | Encje wentylatorów. Domyślnie wentylator pomocniczy i wentylator komory CC2. |
+| `cooling_fan_speed_percent` | Domyślna prędkość wentylatorów od 0 do 100%. Dotychczasowe ustawienia zachowują 100%. |
+| `cooling_fan_overrides` | Opcjonalne prędkości poszczególnych encji z `cooling_fans`. Każdy wpis zawiera `entity_id` oraz `percentage` od 0 do 100. |
 | `stale_after_seconds` | Domyślnie 120 s bez zmiany ważnej wartości podczas druku lub oczekiwania na odbiór |
 | `offline_alert_after_seconds` | Domyślnie 300 s od stwierdzenia przerwy w telemetrii. Alarm wymaga utraty telemetrii w stanie Status Druku = `printing`. `0` wyłącza wpisy w dzwonku o przerwie i powrocie. |
 
@@ -58,9 +60,18 @@ Czas końca wyświetlany przez Elegoo Printer jest szacunkiem z pozostałego cza
 
 ## Chłodzenie wentylatorami
 
-Po włączeniu `post_print_cooling` aplikacja ustawia wentylatory z listy `cooling_fans` na 100%. Robi to po rozpoznaniu zakończenia druku, gdy CC2 zgłasza `idle`, zadana temperatura stołu wynosi 0°C, a aktualna przekracza `cooling_threshold_c`. Przy temperaturze równej lub niższej od progu wysyła polecenie wyłączenia. Ten sam próg służy powiadomieniu o odbiorze.
+Po włączeniu `post_print_cooling` aplikacja ustawia wentylatory z listy `cooling_fans` na skonfigurowane prędkości. Robi to po rozpoznaniu zakończenia druku, gdy CC2 zgłasza `idle`, zadana temperatura stołu wynosi 0°C, a aktualna przekracza `cooling_threshold_c`. Przy temperaturze równej lub niższej od progu wysyła polecenie wyłączenia. Ten sam próg służy powiadomieniu o odbiorze.
 
 Domyślne encje to `fan.drukarka_3d_cc2_auxiliary_fan` i `fan.drukarka_3d_cc2_enclosure_fan`. Przy niedostępnych lub nieaktualnych danych aplikacja wstrzymuje wysyłanie poleceń. Zapamiętuje obsługiwane wentylatory, więc po powrocie telemetrii lub restarcie może dokończyć chłodzenie i je wyłączyć. Po wykryciu kolejnego zadania sterowanie wraca do drukarki.
+
+`cooling_fan_speed_percent` dotyczy wszystkich wentylatorów z `cooling_fans`. Wpis w `cooling_fan_overrides` ma pierwszeństwo dla wybranej encji. Wartość 0 pomija dany wentylator podczas chłodzenia. Przykład ustawia 60% dla wentylatora pomocniczego i 40% dla wentylatora komory.
+
+```yaml
+cooling_fan_speed_percent: 60
+cooling_fan_overrides:
+  - entity_id: fan.drukarka_3d_cc2_enclosure_fan
+    percentage: 40
+```
 
 ## Zachowanie przy przerwie w komunikacji
 

@@ -17,7 +17,6 @@ TITLE="Drukarka 3D CC2"
 HA_NOTIFICATION="persistent_notification.create"
 ERROR_SETTLE_SECONDS=3
 IDLE_SETTLE_SECONDS=4
-COOLING_SPEED=100
 
 
 @dataclass(frozen=True)
@@ -52,6 +51,12 @@ class Monitor:
 	def __init__(self,path: Path,config: Config) -> None:
 		self.config=config
 		self.printer=config.entities["print_status"]
+		self.cooling_speeds: dict[str,int]={}
+		if config.post_print_cooling:
+			for fan in config.cooling_fans:
+				speed=config.cooling_fan_overrides.get(fan,config.cooling_fan_speed_percent)
+				if speed:
+					self.cooling_speeds[fan]=speed
 		self.db=sqlite3.connect(path)
 		self.db.row_factory=sqlite3.Row
 		self.db.executescript("""
@@ -101,8 +106,7 @@ class Monitor:
 
 	@property
 	def fan_entities(self) -> set[str]:
-		fans=set(self.config.cooling_fans) if self.config.post_print_cooling else set()
-		return fans.union((self.state.get("cooling") or {}).get("active_fans",()))
+		return set(self.cooling_speeds).union((self.state.get("cooling") or {}).get("active_fans",()))
 
 	def invalidate_controls(self) -> None:
 		self.cooling_safe=False
@@ -353,17 +357,17 @@ class Monitor:
 			self._plan_fans(reading,cooling,bed)
 
 	def _plan_fans(self,reading: Reading,cooling: dict[str,Any],bed: float) -> None:
-		requested_fans=()
-		if self.config.post_print_cooling and not cooling.get("queued") and bed > self.config.threshold:
-			requested_fans=self.config.cooling_fans
+		requested_fans={}
+		if not cooling.get("queued") and bed > self.config.threshold:
+			requested_fans=self.cooling_speeds
 		active_fans=set(cooling.get("active_fans",()))
-		for entity_id in requested_fans:
+		for entity_id,requested_speed in requested_fans.items():
 			speed=reading.fan_speed(entity_id)
 			if speed is None:
 				continue
 			active_fans.add(entity_id)
-			if speed != COOLING_SPEED:
-				self.fan_commands[entity_id]=FanCommand(cooling["key"],entity_id,COOLING_SPEED)
+			if speed != requested_speed:
+				self.fan_commands[entity_id]=FanCommand(cooling["key"],entity_id,requested_speed)
 		for entity_id in sorted(active_fans):
 			if entity_id in requested_fans:
 				continue

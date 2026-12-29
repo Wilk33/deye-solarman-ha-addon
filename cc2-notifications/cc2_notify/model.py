@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass,field
 from datetime import datetime
 from typing import Any
 
@@ -54,6 +54,8 @@ class Config:
 	offline_after: int=300
 	post_print_cooling: bool=False
 	cooling_fans: tuple[str,...]=()
+	cooling_fan_speed_percent: int=100
+	cooling_fan_overrides: dict[str,int]=field(default_factory=dict)
 
 	@classmethod
 	def from_options(cls,options: dict[str,Any]) -> Config:
@@ -74,6 +76,22 @@ class Config:
 		targets=tuple(dict.fromkeys(str(item).strip() for item in options.get("notification_targets",[])))
 		fans=tuple(dict.fromkeys(str(item).strip() for item in options.get("cooling_fans",[])))
 		post_print_cooling=bool(options.get("post_print_cooling",False))
+		default_speed=options.get("cooling_fan_speed_percent",100)
+		if type(default_speed) is not int or not 0 <= default_speed <= 100:
+			raise ValueError("cooling_fan_speed_percent musi być liczbą całkowitą od 0 do 100")
+		overrides={}
+		for item in options.get("cooling_fan_overrides") or []:
+			if not isinstance(item,dict):
+				raise ValueError("Wpis w cooling_fan_overrides musi zawierać entity_id i percentage")
+			entity=str(item.get("entity_id","")).strip()
+			speed=item.get("percentage")
+			if not entity.startswith("fan.") or not ENTITY_ID.fullmatch(entity):
+				raise ValueError("W cooling_fan_overrides użyj identyfikatorów encji fan.*")
+			if entity in overrides:
+				raise ValueError(f"W cooling_fan_overrides encja {entity} może wystąpić tylko raz")
+			if type(speed) is not int or not 0 <= speed <= 100:
+				raise ValueError(f"Prędkość {entity} musi być liczbą całkowitą od 0 do 100")
+			overrides[entity]=speed
 		if any(not ENTITY_ID.fullmatch(entity) for entity in (*filter(None,entities.values()),*telemetry)):
 			raise ValueError("Opcje encji muszą zawierać identyfikatory w formacie domena.nazwa")
 		mapped=[entity for entity in entities.values() if entity]
@@ -90,7 +108,7 @@ class Config:
 		return cls(
 			entities,telemetry,targets,float(options.get("cooling_threshold_c",30)),
 			int(options.get("stale_after_seconds",120)),int(options.get("offline_alert_after_seconds",300)),
-			post_print_cooling,fans,
+			post_print_cooling,fans,default_speed,overrides,
 		)
 
 	@property
